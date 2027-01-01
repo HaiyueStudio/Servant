@@ -1,4 +1,4 @@
-//! Host-owned SQLite snapshots. Only this worker touches the avatar registry.
+//! Host-owned SQLite snapshots shared with the external appearance manager.
 use crate::appearance::store;
 use crate::{
     avatar::{self, Bundle},
@@ -33,6 +33,8 @@ impl Op {
     }
 }
 pub struct Menu {
+    // Connection-local freshness check for this menu, independent of gallery confirmations.
+    pub revision: i64,
     pub appearance: Option<String>,
     pub parents: std::collections::BTreeMap<String, String>,
     pub providers: Vec<(String, String, bool, bool)>,
@@ -92,6 +94,9 @@ pub(crate) fn setup(db: &Connection) -> Result<()> {
           CREATE TABLE IF NOT EXISTS active(singleton INTEGER PRIMARY KEY CHECK(singleton=1),profile TEXT NOT NULL);")?;
     store::setup(db)
 }
+fn data_version(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+}
 impl Catalog {
     pub fn new(mut db: Connection, root: PathBuf, initial: &str) -> Result<Self> {
         setup(&db)?;
@@ -126,9 +131,41 @@ impl Catalog {
         })
     }
     pub fn change(&mut self, op: Op) -> Result<Screen> {
+        self.load(op, None, None)
+    }
+    pub fn apply_menu(&mut self, op: Op, actor: &str, seen: i64) -> Result<Screen> {
+        // A local confirmation may be open while a second process upgrades
+        // or replaces its target. Cancel and refresh are always read-only.
+        let expected = (!matches!(op, Op::Refresh | Op::Cancel)).then_some(seen);
+        self.load(op, Some(actor), expected)
+    }
+    pub fn observe(&mut self, actor: &str, revision: i64) -> Result<Option<Box<Screen>>> {
+        // SQLite changes this connection's data_version on *external commits*.
+        // Never enumerate assets, decode atlases or update settings on idle ticks.
+        if self.preview.is_some() || data_version(&self.db)? == revision {
+            return Ok(None);
+        }
+        let snapshot = self.load(Op::Refresh, Some(actor), None)?;
+        // A writer waiting for the read transaction can commit on release.
+        // Coalesce superseded results instead of briefly showing an old skin.
+        if data_version(&self.db)? != snapshot.menu.revision {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(snapshot)))
+    }
+    fn load(&mut self, op: Op, expected: Option<&str>, seen: Option<i64>) -> Result<Screen> {
         let tx = self.db.transaction()?;
         let mut pending = None;
         let active: String = tx.query_row("SELECT profile FROM active", [], |r| r.get(0))?;
+        if let Some(actor) = expected {
+            ensure!(actor == active, "当前档案已变化，请重新启动桌宠后核对");
+        }
+        // The preceding read pins the snapshot before we take its version.
+        let revision = data_version(&tx)?;
+        ensure!(
+            seen.is_none_or(|v| v == revision),
+            "形象库已更新，请取消预览或刷新后重新选择"
+        );
         let persist = matches!(op, Op::Adopt | Op::Install | Op::Wear(_) | Op::New(_));
         let mut actor = active.clone();
         match &op {
@@ -261,6 +298,7 @@ impl Catalog {
             }
         }
         let menu = Menu {
+            revision,
             providers: store::providers(&tx)?,
             parents: tx
                 .prepare("SELECT asset,provider FROM appearance_binding WHERE slot=0")?

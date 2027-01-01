@@ -9,11 +9,15 @@ pub(crate) struct Trial {
     step: u8,
     export_step: u8,
     export_trial: bool,
+    pub(crate) gallery: bool,
+    checkpoint: Option<&'static str>,
+    presented_revision: Option<i64>,
     next: Instant,
     during_reply: bool,
     report: Option<String>,
     inbox: bool,
     frames: usize,
+    controller: usize,
     started: Instant,
 }
 
@@ -56,24 +60,67 @@ impl Trial {
         };
         let inbox = root.join("with-inbox").is_file();
         ensure!(!inbox || report.is_some());
+        let gallery = root.join("with-gallery").is_file();
+        ensure!(!gallery || inbox && root.join("with-export").is_file());
         let now = Instant::now();
         Ok(Self {
             step: 0,
             export_step: 0,
+            gallery,
+            checkpoint: None,
+            presented_revision: None,
             export_trial: root.join("with-export").is_file(),
             next: now,
             during_reply: false,
             report,
             inbox,
             frames: 0,
+            controller: 0,
             started: now,
         })
+    }
+    pub fn gallery_pose(
+        &self,
+        lib: &crate::daily::Library,
+        time: f32,
+    ) -> Option<(Action, crate::hya::Pose)> {
+        let kind = match self.checkpoint? {
+            "game" => return None,
+            "review" => Action::Think,
+            _ => Action::Run,
+        };
+        let clip = lib.clip(kind);
+        Some((kind, clip.sample(time % clip.duration)))
+    }
+    // Report only a successfully drawn frame in our synthetic fixture.
+    pub fn gallery_frame(
+        &mut self,
+        menu: &crate::cast::Menu,
+        role: &Character,
+        atlas: &Atlas,
+        visible: &Atlas,
+        lib: &crate::daily::Library,
+    ) -> Result<()> {
+        if self.gallery && self.presented_revision != Some(menu.revision) {
+            self.presented_revision = Some(menu.revision);
+            let value = serde_json::json!({
+                "controller":self.controller,"revision":menu.revision,"actor":role.id,"skin":menu.skin,"appearance":menu.appearance,
+                "visible":crc32fast::hash(&visible.rgba),"atlas":crc32fast::hash(&atlas.rgba),"run":lib.clip(Action::Run).duration,
+                "think":lib.clip(Action::Think).duration,"sheets":lib.sheets.len()
+            });
+            writeln!(std::io::stdout(), "GALLERY_FRAME {value}")?;
+            std::io::stdout().flush()?;
+        }
+        Ok(())
     }
     pub fn frame(&mut self, action: Option<Action>, character: &Character) {
         let expected = match character.personality.result_gesture {
             ResultGesture::Bright => Action::Pat,
             ResultGesture::Calm => Action::Ponder,
         };
+        if self.gallery && self.step >= 20 && action == Some(Action::Controller) {
+            self.controller += 1;
+        }
         if self.step == 2 && action == Some(expected) {
             self.frames += 1;
         }
@@ -81,7 +128,9 @@ impl Trial {
     pub fn tick(&mut self, chat: &mut Chat, memory: &Memory, role: &Character) -> Result<bool> {
         ensure!(
             self.started.elapsed()
-                < Duration::from_secs(if self.export_trial {
+                < Duration::from_secs(if self.gallery {
+                    130
+                } else if self.export_trial {
                     46
                 } else if self.inbox {
                     23
@@ -91,6 +140,44 @@ impl Trial {
             "result trial stalled at {}",
             self.step
         );
+        if let Some(phase) = self.checkpoint {
+            ensure!(
+                memory.scope == format!("{}/fixture", role.id)
+                    && read(chat.input) == "仅保留草稿"
+                    && chat.turns == 1
+                    && chat.last_answer.contains("继续吧")
+                    && memory.recent()?.is_empty()
+            );
+            if phase == "review" {
+                ensure!(
+                    chat.export.open()
+                        && chat.tools.source() == Some("tools")
+                        && read(unsafe { GetDlgItem(chat.hwnd, export::BODY as i32) })
+                            .contains("INERT_COMMAND")
+                );
+            } else if phase == "game" {
+                ensure!(
+                    chat.tools.listening()
+                        && chat.tools.source() == Some("play")
+                        && chat.tools.display.active,
+                    "live game interrupted"
+                );
+            } else {
+                ensure!(
+                    chat.tools.listening()
+                        && chat.tools.source() == Some("play")
+                        && read(chat.result_pane).contains("学习报告")
+                );
+            }
+            let resume = std::env::current_exe()?
+                .parent()
+                .unwrap()
+                .join(format!("resume-{phase}-{}", role.id));
+            if !resume.is_file() {
+                return Ok(false);
+            }
+            self.checkpoint = None;
+        }
         if Instant::now() < self.next {
             return Ok(false);
         }
@@ -261,6 +348,9 @@ impl Trial {
                         "wrong scoped learning report for {}",
                         role.id
                     );
+                    if self.gallery {
+                        self.checkpoint = Some("report");
+                    }
                     marker("report", chat.hwnd)?;
                     delay = 600;
                 }
@@ -333,8 +423,29 @@ impl Trial {
                         && read(chat.result_pane).contains("待取 1 封")
                         && !chat.history.contains("后台监听")
                 );
+                if self.gallery {
+                    ensure!(chat.tools.route("/play 陪我玩鲸屿制造", &memory.scope)?);
+                }
             }
-            14 | 20 => {
+            20 if self.gallery => {
+                if self.controller < 4 {
+                    return Ok(false);
+                }
+                self.checkpoint = Some("game");
+                marker("game", chat.hwnd)?;
+            }
+            14 | 20 | 21 => {
+                if self.gallery {
+                    ensure!(
+                        self.controller >= 6 && chat.tools.display.active && chat.tools.listening()
+                    );
+                    writeln!(
+                        std::io::stdout(),
+                        "PASS live game controller frames={} role={}",
+                        self.controller,
+                        role.id
+                    )?;
+                }
                 let notes: i64 = memory
                     .db
                     .query_row("SELECT count(*) FROM note", [], |r| r.get(0))?;
@@ -524,6 +635,9 @@ impl Trial {
                 ensure!(
                     enabled(export::COMMIT) && read(field(export::INFO)).contains(&memory.scope)
                 );
+                if self.gallery {
+                    self.checkpoint = Some("review");
+                }
                 marker("review", root)?;
                 delay = 550;
             }

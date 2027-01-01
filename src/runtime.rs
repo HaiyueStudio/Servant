@@ -15,10 +15,17 @@ use std::{
     time::Duration,
 };
 
+mod gallery;
 #[derive(Clone)]
 pub enum Work {
+    Observe(gallery::Query),
     Native(crate::capability::Change),
-    Avatar(Op),
+    Open,
+    Avatar {
+        op: Op,
+        actor: String,
+        revision: i64,
+    },
     Wasm(plugins::Job),
 }
 pub enum View {
@@ -56,11 +63,25 @@ impl Plugin for Adapter {
         let out = out.clone();
         ctx.on::<Request, _>(observer_sync(move |_, (epoch, w): (u64, Work)| {
             let result = match w {
-                Work::Avatar(op) => catalog
+                Work::Observe(check) => {
+                    check.run(&catalog);
+                    return Ok(());
+                }
+                Work::Open => catalog
                     .0
                     .lock()
                     .map_err(|_| anyhow::anyhow!("形象库已停止"))
-                    .and_then(|mut db| db.change(op))
+                    .and_then(|mut db| db.change(Op::Open))
+                    .map(|s| View::Avatar(Box::new(s))),
+                Work::Avatar {
+                    op,
+                    actor,
+                    revision,
+                } => catalog
+                    .0
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("形象库已停止"))
+                    .and_then(|mut db| db.apply_menu(op, &actor, revision))
                     .map(|s| View::Avatar(Box::new(s))),
                 Work::Native(c) => c.run().map(View::Native),
                 Work::Wasm(job) => job.execute().map(View::Action),
@@ -78,11 +99,13 @@ pub struct Host {
     thread: Option<thread::JoinHandle<()>>,
     epoch: u64,
     pub busy: bool,
+    gallery: gallery::Watch,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 impl Host {
     pub fn start(db: Catalog) -> Result<(Self, Screen)> {
-        let (tx, mut input) = tokio::sync::mpsc::channel(1);
+        // One foreground job and one optional read-only gallery check.
+        let (tx, mut input) = tokio::sync::mpsc::channel(2);
         let (out, rx) = mpsc::sync_channel(2);
         let thread = thread::Builder::new()
             .name("pet-cordis".into())
@@ -120,9 +143,10 @@ impl Host {
             thread: Some(thread),
             epoch: 0,
             busy: false,
+            gallery: gallery::Watch::new(),
             cancel: None,
         };
-        host.send(Work::Avatar(Op::Open))?;
+        host.send(Work::Open)?;
         let (_, reply) = host.rx.recv_timeout(Duration::from_secs(15))?;
         host.busy = false;
         let View::Avatar(screen) = reply? else {
@@ -130,8 +154,18 @@ impl Host {
         };
         Ok((host, *screen))
     }
+    pub fn avatar(&mut self, op: Op, actor: &str, revision: i64) -> Result<()> {
+        self.send(Work::Avatar {
+            op,
+            actor: actor.to_owned(),
+            revision,
+        })
+    }
     pub fn send(&mut self, work: Work) -> Result<()> {
         ensure!(!self.busy, "正在切换形象或执行插件");
+        if matches!(work, Work::Open | Work::Avatar { .. }) {
+            self.gallery.discard();
+        }
         self.epoch = self.epoch.wrapping_add(1);
         if let Work::Wasm(j) = &work {
             self.cancel = Some(j.cancellation());
@@ -235,7 +269,7 @@ mod tests {
             } else {
                 assert_eq!(h.ready().await?, FiberState::Active);
             }
-            ctx.emit::<Request>(Routing::Unscoped, (i, Work::Avatar(Op::Open)))
+            ctx.emit::<Request>(Routing::Unscoped, (i, Work::Open))
                 .await?;
             count += rx.try_iter().count();
             assert_eq!(count, [1, 2, 2][i as usize - 1]);
@@ -246,12 +280,12 @@ mod tests {
         assert_eq!(h.ready().await?, FiberState::Active);
         grant.remove()?;
         assert_eq!(h.ready().await?, FiberState::Pending);
-        ctx.emit::<Request>(Routing::Unscoped, (4, Work::Avatar(Op::Open)))
+        ctx.emit::<Request>(Routing::Unscoped, (4, Work::Open))
             .await?;
         assert_eq!(rx.try_iter().count(), 0);
         let _g = ctx.provide(service)?;
         assert_eq!(h.ready().await?, FiberState::Active);
-        ctx.emit::<Request>(Routing::Unscoped, (5, Work::Avatar(Op::Open)))
+        ctx.emit::<Request>(Routing::Unscoped, (5, Work::Open))
             .await?;
         assert_eq!(rx.try_iter().count(), 1);
         h.dispose().await?;

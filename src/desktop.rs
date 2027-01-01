@@ -570,7 +570,12 @@ pub fn run(smoke: bool) -> Result<()> {
             }
         });
     let safe = std::env::args().any(|a| a == "--safe-avatars");
-    let storage = if let Some(q) = &qa {
+    let gallery_trial = result_trial.as_ref().is_some_and(|t| t.gallery);
+    let storage = if gallery_trial {
+        let home = crate::pipe::home()?;
+        ensure!(home.join("avatars.sqlite3").is_file() && !safe);
+        Some(home)
+    } else if let Some(q) = &qa {
         Some(q.dir.clone())
     } else if isolated || safe {
         None
@@ -605,7 +610,7 @@ pub fn run(smoke: bool) -> Result<()> {
         },
     ) = match boot() {
         Ok(v) => v,
-        Err(e) if qa.is_none() => {
+        Err(e) if qa.is_none() && !gallery_trial => {
             eprintln!("形象库不可用 {e}");
             Host::start(Catalog::new(
                 rusqlite::Connection::open_in_memory()?,
@@ -615,6 +620,7 @@ pub fn run(smoke: bool) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
+    let follow_gallery = storage.is_some() && (!isolated || gallery_trial) && !safe;
     if let Some(m) = monitor.as_mut()
         && let Err(e) = m.switch(&pack.character.id)
     {
@@ -1171,7 +1177,7 @@ pub fn run(smoke: bool) -> Result<()> {
                 SWITCH => {
                     let id = if msg.wParam == 7 { "maple" } else { "whale" };
                     if !runtime.busy && id != character.id && chat.can_switch() {
-                        runtime.send(Work::Avatar(Op::Switch(id.into())))?;
+                        runtime.avatar(Op::Switch(id.into()), &character.id, avatars.revision)?;
                         switching = true;
                     }
                 }
@@ -1242,7 +1248,7 @@ pub fn run(smoke: bool) -> Result<()> {
                                 continue;
                             }
                             switching = op.changes_scope();
-                            if let Err(e) = runtime.send(Work::Avatar(op)) {
+                            if let Err(e) = runtime.avatar(op, &character.id, avatars.revision) {
                                 switching = false;
                                 report(&e.to_string());
                             }
@@ -1388,7 +1394,7 @@ pub fn run(smoke: bool) -> Result<()> {
                                         report(&e.to_string());
                                         continue;
                                     }
-                                    runtime.send(Work::Avatar(Op::Refresh))?;
+                                    runtime.avatar(Op::Refresh, &character.id, avatars.revision)?;
                                     continue;
                                 }
                                 16 => wardrobe.restore(role, true).map(|p| (None, p)),
@@ -1460,7 +1466,18 @@ pub fn run(smoke: bool) -> Result<()> {
                     }
                 }
                 WM_TIMER => {
-                    if let Some(reply) = runtime.poll() {
+                    let mut live = false;
+                    let reply = runtime.poll().or_else(|| {
+                        let allow = follow_gallery
+                            && !switching
+                            && avatars.preview.is_none()
+                            && preview.is_none()
+                            && job.is_none();
+                        let screen = runtime.gallery(&character.id, avatars.revision, allow)?;
+                        live = true;
+                        Some(Ok(View::Avatar(screen)))
+                    });
+                    if let Some(reply) = reply {
                         switching = false;
                         wasm_busy = false;
                         match reply {
@@ -1548,22 +1565,26 @@ pub fn run(smoke: bool) -> Result<()> {
                                     extra,
                                 } = pack;
                                 library = next_library;
-                                special = None;
-                                preview = None;
-                                extensions.revoke();
-                                auto = !cast_test;
-                                repeat = false;
-                                daily = daily::Director::new(Instant::now());
-                                stroke = Default::default();
+                                if !live {
+                                    special = None;
+                                    preview = None;
+                                    extensions.revoke();
+                                    auto = !cast_test;
+                                    repeat = false;
+                                    daily = daily::Director::new(Instant::now());
+                                    stroke = Default::default();
+                                }
                                 gpu.switch_atlas(&a);
                                 texture_page = None;
                                 last_mask = None;
                                 last_pose = None;
-                                greeting = (cast_test
-                                    || (!daily_demo
-                                        && !night
-                                        && !monitor.as_ref().is_some_and(|m| m.journal.quiet)))
-                                .then(Instant::now);
+                                if !live {
+                                    greeting = (cast_test
+                                        || (!daily_demo
+                                            && !night
+                                            && !monitor.as_ref().is_some_and(|m| m.journal.quiet)))
+                                    .then(Instant::now);
+                                }
                                 if changed {
                                     crate::panel::put(
                                         hwnd,
@@ -1956,7 +1977,8 @@ pub fn run(smoke: bool) -> Result<()> {
                     let sampled = qa
                         .as_ref()
                         .filter(|_| !runtime.busy)
-                        .and_then(|q| q.sample(&library));
+                        .and_then(|q| q.sample(&library))
+                        .or_else(|| result_trial.as_ref()?.gallery_pose(&library, elapsed));
                     let reaction = if sampled.is_some() {
                         sampled
                     } else if let Some(cue) = gesture {
@@ -2066,6 +2088,7 @@ pub fn run(smoke: bool) -> Result<()> {
                         }
                         last_pose = Some((pose, n));
                         if let Some(trial) = result_trial.as_mut() {
+                            trial.gallery_frame(&avatars, &character, &a, visible, &library)?;
                             trial.frame(reaction.map(|r| r.0), &character);
                         }
                         if typing_test && reaction.is_some_and(|(k, _)| k == Reaction::Typing) {
@@ -2152,7 +2175,7 @@ pub fn run(smoke: bool) -> Result<()> {
                             crate::cast_qa::Step::Wait => {}
                             crate::cast_qa::Step::Send(op) => {
                                 switching = op.changes_scope();
-                                runtime.send(Work::Avatar(op))?;
+                                runtime.avatar(op, &character.id, avatars.revision)?;
                             }
                         }
                     }

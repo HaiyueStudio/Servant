@@ -163,3 +163,57 @@ fn validate_all_actions_and_bindings() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn external_updates_pin_a_snapshot_and_refuse_stale_menu_writes() -> Result<()> {
+    let (dir, _) = fixture()?;
+    let path = dir.join("registry.db");
+    let mut client = Catalog::new(Connection::open(&path)?, dir.clone(), "whale")?;
+    let mut external = Connection::open(&path)?;
+    let preview = client.change(Op::Preview(ID.into()))?;
+    let installed = client.apply_menu(Op::Install, "whale", preview.menu.revision)?;
+    let rev = installed.menu.revision;
+    assert!(client.observe("whale", rev)?.is_none());
+    {
+        let tx = external.transaction()?;
+        tx.execute("INSERT INTO disabled VALUES(?)", [ID])?;
+        assert!(client.observe("whale", rev)?.is_none());
+        tx.rollback()?;
+    }
+    assert!(client.observe("whale", rev)?.is_none());
+    external.execute("INSERT INTO disabled VALUES(?)", [ID])?;
+    assert!(
+        client
+            .apply_menu(Op::Remove(ID.into()), "whale", rev)
+            .is_err()
+    );
+    let off = client.observe("whale", rev)?.unwrap();
+    assert!(off.menu.skin.is_empty() && off.menu.installed.len() == 1);
+    let active = client.apply_menu(Op::Preview(ID.into()), "whale", off.menu.revision)?;
+    external.execute("DELETE FROM disabled", [])?;
+    assert!(client.observe("whale", active.menu.revision)?.is_none());
+    assert!(
+        client
+            .apply_menu(Op::Adopt, "whale", active.menu.revision)
+            .is_err()
+    );
+    let on = client.apply_menu(Op::Cancel, "whale", active.menu.revision)?;
+    assert_eq!(on.menu.skin, ID);
+    assert_eq!(on.menu.profiles.len(), 2);
+    external.execute("UPDATE active SET profile='maple'", [])?;
+    assert!(client.observe("whale", on.menu.revision).is_err());
+    assert!(
+        client
+            .apply_menu(Op::Refresh, "whale", on.menu.revision)
+            .is_err()
+    );
+    external.execute("UPDATE active SET profile='whale'", [])?;
+    let back = client.observe("whale", on.menu.revision)?.unwrap();
+    assert_eq!(back.pack.character.id, "whale");
+    assert_eq!(back.menu.skin, ID);
+    assert!(client.observe("whale", back.menu.revision)?.is_none());
+    drop(external);
+    drop(client);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
