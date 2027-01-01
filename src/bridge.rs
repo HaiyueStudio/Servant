@@ -166,6 +166,8 @@ impl Process {
             && matches!(p["op"].as_str(), Some("menu" | "command"))
         {
             600000
+        } else if method == "desktop.export" {
+            20000
         } else if method == "desktop.request" {
             15000
         } else {

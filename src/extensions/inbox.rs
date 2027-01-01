@@ -75,7 +75,7 @@ impl Listener {
             .name("desktop-inbox".into())
             .spawn(move || {
                 let mut run = || -> Result<()> {
-                    let mut process = reg.launch_channel(stop.clone(), true)?;
+                    let mut process = reg.launch_channel(stop.clone(), super::Channel::Inbox)?;
                     let mut first = true;
                     let mut busy = 0;
                     while !stop.load(Ordering::Acquire) {

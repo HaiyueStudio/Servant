@@ -1,3 +1,4 @@
+mod export;
 pub(crate) mod result_trial;
 pub(crate) mod results;
 use crate::{
@@ -145,6 +146,7 @@ pub struct Chat {
     user: String,
     history: String,
     results: results::Tray,
+    export: export::State,
     result_pane: HWND,
     result_label: HWND,
     feedback: Option<Instant>,
@@ -324,14 +326,15 @@ impl Chat {
             ShowWindow(result_label, SW_HIDE);
             let attach = add(
                 w!("BUTTON"),
-                w!("附带相关记忆（发送前预览）"),
+                w!("附带记忆（发送前预览）"),
                 WS_TABSTOP | BS_AUTOCHECKBOX as u32,
                 ATTACH,
                 20,
                 342,
-                288,
+                188,
                 29,
             )?;
+            btn(export::OPEN, w!("另存回复"), 214, 340, 94)?;
             btn(COMPOSE, w!("组合动作"), 317, 340, 119)?;
             btn(NOTE, w!("把输入记为偏好"), 446, 340, 140)?;
             let input = add(
@@ -355,6 +358,7 @@ impl Chat {
             btn(CANCEL, w!("取消"), 386, 488, 72)?;
             btn(SEND, w!("发送到 Codex"), 468, 488, 118)?;
             let status = add(w!("STATIC"), w!(""), 0, 0, 20, 536, 566, 50)?;
+            export::add_controls(add)?;
             let val = Self {
                 tools: Default::default(),
                 browser: Default::default(),
@@ -382,6 +386,7 @@ impl Chat {
                 user: String::new(),
                 history: String::new(),
                 results: Default::default(),
+                export: Default::default(),
                 result_pane,
                 result_label,
                 feedback: None,
@@ -403,16 +408,22 @@ impl Chat {
         }
     }
     pub fn composing(&self, hwnd: HWND) -> bool {
-        hwnd == self.input && unsafe { !GetPropW(hwnd, w!("Pet.Composition")).is_null() }
+        (hwnd == self.input || self.export.open())
+            && unsafe { !GetPropW(hwnd, w!("Pet.Composition")).is_null() }
     }
     pub fn show(&self) {
         unsafe {
             ShowWindow(self.hwnd, SW_RESTORE);
             SetForegroundWindow(self.hwnd);
-            SetFocus(self.input);
+            SetFocus(if self.export.open() {
+                GetDlgItem(self.hwnd, export::BODY as i32)
+            } else {
+                self.input
+            });
         }
     }
     fn controls(&self) {
+        self.export_button();
         unsafe {
             for id in [
                 NEW, COMPOSE, WORKSHOP, STUDY, USE, MEMORY, ATTACH, DRAFT, SEND, INPUT, NOTE, 311,
@@ -570,6 +581,8 @@ impl Chat {
         );
     }
     fn reset(&mut self, discard: bool) {
+        self.close_draft();
+        self.export = Default::default();
         // Drop the previous view, links and read receiver together. Late sends have no listener.
         if discard {
             self.browser.clear_scope();
@@ -646,6 +659,28 @@ impl Chat {
         panel: &mut Panel,
         isolated: bool,
     ) -> Result<()> {
+        if self.export.open() || id == export::OPEN {
+            if matches!(id & 65535, export::TITLE | export::BODY) && id >> 16 == EN_CHANGE as usize
+            {
+                self.draft_status();
+                return Ok(());
+            }
+            if matches!(
+                id,
+                export::OPEN | export::NEXT | export::REVIEW | export::COMMIT | export::CANCEL
+            ) && let Err(e) = self.export_action(id, &c.display_name, &m.scope, isolated)
+            {
+                if self.export.open() {
+                    put(
+                        unsafe { GetDlgItem(self.hwnd, export::INFO as i32) },
+                        &e.to_string(),
+                    );
+                } else {
+                    return Err(e);
+                }
+            }
+            return Ok(());
+        }
         if results::ACTIONS.contains(&id) {
             self.result_action(id);
             return Ok(());
@@ -900,6 +935,7 @@ impl Chat {
         self.result("本机工具", text, false);
     }
     pub fn tick_extension(&mut self, scope: Option<&str>) {
+        self.tick_export(scope);
         if let Some(text) = self.tools.tick(scope) {
             let source = self
                 .tools
@@ -928,7 +964,7 @@ impl Chat {
         if text.trim().is_empty() {
             return;
         }
-        let show = !passive && !self.stream_busy();
+        let show = !passive && !self.stream_busy() && !self.export.open();
         self.results.push(source, text, show, Instant::now());
         if show {
             self.notice.clear();
@@ -965,6 +1001,10 @@ impl Chat {
         self.refresh_results();
     }
     fn refresh_results(&mut self) {
+        if self.export.open() {
+            return;
+        }
+        self.export_button();
         let nav = self.results.nav(self.stream_busy());
         let selected = nav.position.is_some();
         unsafe {
@@ -1047,6 +1087,7 @@ impl Chat {
         self.quick.as_ref().is_some_and(|q| q.open)
     }
     pub fn open_quick(&mut self, owner: HWND, name: &str) -> Result<()> {
+        self.close_draft();
         self.results.expire(Instant::now());
         if self.quick.is_none() {
             self.quick = Some(crate::speech::Speech::new(owner)?);
@@ -1126,6 +1167,17 @@ impl Chat {
         q.display(&title, body);
     }
     pub fn route(&mut self, msg: &MSG) -> bool {
+        if self.export.open() {
+            if msg.message == WM_KEYDOWN
+                && msg.wParam == VK_ESCAPE as usize
+                && unsafe { IsChild(self.hwnd, msg.hwnd) != 0 }
+                && !self.composing(msg.hwnd)
+            {
+                self.close_draft();
+                return true;
+            }
+            return false;
+        }
         if msg.message == WM_KEYDOWN
             && msg.lParam & (1 << 30) == 0
             && unsafe {
@@ -1306,6 +1358,7 @@ impl Chat {
                     put(q.input, "");
                     q.set_busy(false);
                 }
+                self.export.answer_scope = memory.map(|m| m.scope.clone());
                 self.last_answer = text;
                 if let Some(m) = memory {
                     let _ = m.chat_event(&self.user);
@@ -1383,6 +1436,8 @@ impl Chat {
                     self.status,
                     GetDlgItem(self.hwnd, SEND as i32),
                     GetDlgItem(self.hwnd, STUDY as i32),
+                    GetDlgItem(self.hwnd, export::BODY as i32),
+                    GetDlgItem(self.hwnd, export::COMMIT as i32),
                 ] {
                     let mut child = RECT::default();
                     GetWindowRect(h, &mut child);

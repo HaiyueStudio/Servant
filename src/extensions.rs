@@ -1,5 +1,6 @@
 //! One foreground extension at a time. Only explicit menu and slash commands
-//! can start a process. Never forward ordinary chat, notes or task history.
+//! can start a foreground process. A separate export channel accepts a user-reviewed draft.
+pub(crate) mod export;
 mod inbox;
 use crate::{
     bridge::Process,
@@ -26,7 +27,7 @@ use std::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Registration {
     id: String,
@@ -39,6 +40,11 @@ fn valid_id(s: &str) -> bool {
     (1..=32).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+enum Channel {
+    Commands,
+    Inbox,
+    Export,
 }
 impl Registration {
     fn load(id: &str) -> Result<Self> {
@@ -59,9 +65,9 @@ impl Registration {
         Ok(s)
     }
     fn launch(&self, cancel: Arc<AtomicBool>) -> Result<Process> {
-        self.launch_channel(cancel, false)
+        self.launch_channel(cancel, Channel::Commands)
     }
-    fn launch_channel(&self, cancel: Arc<AtomicBool>, inbox: bool) -> Result<Process> {
+    fn launch_channel(&self, cancel: Arc<AtomicBool>, channel: Channel) -> Result<Process> {
         let exe = &self.executable;
         regular(exe, false)?;
         let mut f = fs::OpenOptions::new().read(true).share_mode(1).open(exe)?;
@@ -71,7 +77,10 @@ impl Registration {
             format!("{:x}", h.finalize()) == self.sha256,
             "扩展程序已更改，请重新审核安装"
         );
-        let manifest = if inbox {
+        let manifest = if matches!(channel, Channel::Export) {
+            json!({"id":self.id,"version":self.version,"permissions":["reply.explicit","actor.scope","artifact.create"],
+                "provides":[{"name":"desktop.export","major":1,"method":"desktop.export"}]})
+        } else if matches!(channel, Channel::Inbox) {
             json!({"id":self.id,"version":self.version,"permissions":["inbox.counts","actor.scope"],
                 "provides":[{"name":"desktop.inbox","major":1,"method":"desktop.inbox"}]})
         } else {
@@ -80,7 +89,9 @@ impl Registration {
         let mut cmd = Command::new(exe);
         cmd.current_dir(exe.parent().context("目录")?)
             .arg("--stdio");
-        if inbox {
+        if matches!(channel, Channel::Export) {
+            cmd.arg("--export-reply");
+        } else if matches!(channel, Channel::Inbox) {
             cmd.arg("--inbox");
         }
         Process::connect(cmd, &manifest, false, cancel)

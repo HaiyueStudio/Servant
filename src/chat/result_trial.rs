@@ -7,6 +7,8 @@ use std::{io::Write, time::Duration};
 
 pub(crate) struct Trial {
     step: u8,
+    export_step: u8,
+    export_trial: bool,
     next: Instant,
     during_reply: bool,
     report: Option<String>,
@@ -57,6 +59,8 @@ impl Trial {
         let now = Instant::now();
         Ok(Self {
             step: 0,
+            export_step: 0,
+            export_trial: root.join("with-export").is_file(),
             next: now,
             during_reply: false,
             report,
@@ -76,12 +80,22 @@ impl Trial {
     }
     pub fn tick(&mut self, chat: &mut Chat, memory: &Memory, role: &Character) -> Result<bool> {
         ensure!(
-            self.started.elapsed() < Duration::from_secs(if self.inbox { 23 } else { 16 }),
+            self.started.elapsed()
+                < Duration::from_secs(if self.export_trial {
+                    46
+                } else if self.inbox {
+                    23
+                } else {
+                    16
+                }),
             "result trial stalled at {}",
             self.step
         );
         if Instant::now() < self.next {
             return Ok(false);
+        }
+        if self.export_trial && self.step == 10 && self.export_step < 18 {
+            return self.export_tick(chat, memory, role);
         }
         let q = chat.quick.as_ref().context("no test bubble")?;
         let body = read(q.rich);
@@ -163,6 +177,9 @@ impl Trial {
                 ensure!(
                     nav.position == Some(2) && read(chat.result_pane).contains("**TRAY_LITERAL**")
                 );
+                ensure!(unsafe {
+                    IsWindowEnabled(GetDlgItem(chat.hwnd, export::OPEN as i32)) == 0
+                });
                 marker("panel", chat.hwnd)?;
                 delay = 650;
             }
@@ -353,6 +370,178 @@ impl Trial {
         }
         self.next = Instant::now() + Duration::from_millis(delay);
         self.step += 1;
+        Ok(false)
+    }
+
+    // Drive the actual native controls. All data and scope are from --results-test.
+    fn export_tick(&mut self, chat: &mut Chat, memory: &Memory, role: &Character) -> Result<bool> {
+        let root = chat.hwnd;
+        let field = |id| unsafe { GetDlgItem(root, id as i32) };
+        let enabled = |id| unsafe { IsWindowEnabled(field(id)) != 0 };
+        let tap = |id| press(root, id);
+        let mut delay = 100;
+        let nav = chat.results.nav(chat.stream_busy());
+        ensure!(
+            chat.turns == 1
+                && read(chat.input) == "仅保留草稿"
+                && chat.tools.source() == Some("tools")
+        );
+        match self.export_step {
+            0 => {
+                ensure!(nav.total == 0 && !chat.export.open());
+                tap(export::OPEN)?;
+            }
+            1 => {
+                ensure!(
+                    chat.export.open() && !enabled(export::COMMIT),
+                    "draft not open: {}",
+                    read(chat.status)
+                );
+                let raw = read(field(export::BODY)).replace("\r\n", "\n");
+                ensure!(raw.contains("继续吧") && raw == chat.last_answer.replace("\r\n", "\n"));
+                ensure!(!raw.contains("TRAY_") && !raw.contains("仅保留草稿"));
+                put(field(export::BODY), "NEVER_SAVED");
+                tap(export::CANCEL)?;
+            }
+            2 => {
+                ensure!(!chat.export.open() && read(field(export::BODY)).is_empty());
+                tap(export::OPEN)?;
+            }
+            3 => {
+                let body = read(field(export::BODY));
+                ensure!(body.contains("继续吧") && !body.contains("NEVER_SAVED"));
+                put(
+                    field(export::BODY),
+                    &format!("{body}\r\n\r\n/tools 点击 INERT_COMMAND | 合成正文"),
+                );
+                put(field(export::TITLE), "错误|标题");
+                tap(export::REVIEW)?;
+            }
+            4 => {
+                ensure!(!enabled(export::COMMIT) && read(field(export::INFO)).contains("标题"));
+                put(
+                    field(export::TITLE),
+                    &format!("{}的午后", role.display_name),
+                );
+                marker("draft", root)?;
+                delay = 550;
+            }
+            5 => tap(export::REVIEW)?,
+            6 => {
+                ensure!(enabled(export::COMMIT) && !enabled(export::NEXT));
+                // No tool or message payload may replace the approved bytes.
+                chat.local_notice("TRAY_DURING_DRAFT /tools 点击 ignored".into());
+                ensure!(chat.results.selected().is_none() && chat.export.open());
+                put(field(export::BODY), "altered");
+                tap(export::COMMIT)?;
+            }
+            7 => {
+                ensure!(
+                    chat.export.open()
+                        && !chat.export.busy()
+                        && read(field(export::INFO)).contains("核对")
+                );
+                tap(export::REVIEW)?;
+            }
+            8 => {
+                ensure!(!enabled(export::COMMIT));
+                put(
+                    field(export::BODY),
+                    &format!(
+                        "{}\r\n\r\n/tools 点击 INERT_COMMAND | 合成正文",
+                        chat.last_answer.replace("\r\n", "\n").replace('\n', "\r\n")
+                    ),
+                );
+                tap(export::REVIEW)?;
+            }
+            9 => {
+                ensure!(enabled(export::COMMIT));
+                ensure!(
+                    chat.export_action(export::COMMIT, &role.display_name, "other/fixture", true)
+                        .is_err()
+                );
+                let sidecar = crate::pipe::home()?.join("extensions/tools.reply");
+                let original = std::fs::read(&sidecar)?;
+                let mut desc: serde_json::Value = serde_json::from_slice(&original)?;
+                desc["version"] = serde_json::json!("changed");
+                std::fs::write(&sidecar, serde_json::to_vec(&desc)?)?;
+                let blocked =
+                    chat.export_action(export::COMMIT, &role.display_name, &memory.scope, true);
+                std::fs::write(&sidecar, original)?;
+                ensure!(blocked.is_err() && !chat.export.busy());
+                tap(export::COMMIT)?;
+            }
+            10 | 16 => {
+                if chat.export.busy() || nav.position.is_none() {
+                    ensure!(
+                        !chat.export.open(),
+                        "submit error: {}",
+                        read(field(export::INFO))
+                    );
+                    return Ok(false);
+                }
+                let message = read(chat.result_pane);
+                let suffix = if self.export_step == 10 {
+                    ".docx"
+                } else {
+                    ".xlsx"
+                };
+                ensure!(
+                    message.contains("已生成")
+                        && message.contains(suffix)
+                        && !message.contains("TRAY_"),
+                    "export failed: {message}"
+                );
+                ensure!(nav.total == if self.export_step == 10 { 2 } else { 1 });
+                tap(results::CLEAR)?;
+            }
+            11 => {
+                // Restrict the next draft to a selection within the latest reply.
+                let visible = read(chat.output);
+                let index = visible.rfind("继续吧").context("answer text")?;
+                let offset = visible[..index].encode_utf16().count();
+                unsafe {
+                    SendMessageW(chat.output, EM_SETSEL, offset, (offset + 3) as isize);
+                }
+                tap(export::OPEN)?;
+            }
+            12 => {
+                ensure!(
+                    read(field(export::BODY)) == "继续吧",
+                    "selection was not respected"
+                );
+                tap(export::NEXT)?;
+            }
+            13 => {
+                put(field(export::TITLE), "今天的安排");
+                put(
+                    field(export::BODY),
+                    "- [ ] 继续吧\r\n- [ ] =1+2\r\n- [ ] /tools 点击 INERT_COMMAND\r\n- [x] 完成事项\r\n- [ ] 继续吧",
+                );
+                tap(export::REVIEW)?;
+            }
+            14 => {
+                ensure!(
+                    enabled(export::COMMIT) && read(field(export::INFO)).contains(&memory.scope)
+                );
+                marker("review", root)?;
+                delay = 550;
+            }
+            15 => tap(export::COMMIT)?,
+            17 => {
+                ensure!(
+                    nav.total == 0
+                        && !chat.export.open()
+                        && !chat.history.contains("INERT_COMMAND")
+                );
+                writeln!(std::io::stdout(), "PASS reply export {}", role.id)?;
+                self.export_step = 18;
+                return Ok(false);
+            }
+            _ => unreachable!(),
+        }
+        self.next = Instant::now() + Duration::from_millis(delay);
+        self.export_step += 1;
         Ok(false)
     }
 }
