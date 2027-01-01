@@ -51,8 +51,8 @@ mod work;
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
-        Some("--appearance")=>{
-            if let Err(e)=appearance::store::command(){
+        Some("--appearance") => {
+            if let Err(e) = appearance::store::command() {
                 eprintln!("形象管理失败 · {e:#}");
                 std::process::exit(1)
             }
@@ -60,7 +60,9 @@ fn main() {
         }
         Some("--extension-test") => {
             if let Err(e) = extensions::probe() {
-                eprintln!("{e:#}");
+                // A GUI process can outlive the caller's diagnostic pipes.
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "{e:#}");
                 std::process::exit(1)
             }
             return;

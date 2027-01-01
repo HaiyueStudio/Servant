@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::Write,
     os::windows::fs::OpenOptionsExt,
     path::PathBuf,
     process::Command,
@@ -303,7 +304,6 @@ impl Hub {
 /// Inspect the actual command queue and idle polling path in an isolated test
 /// profile. Do not print the body or interpolate it into a subsequent command.
 fn reaction_probe(id: &str, command: &str, expected: &str) -> Result<()> {
-    use std::io::Write;
     let expected_action = action(expected).context("未知扩展动作")?;
     let scope = "whale/fixture";
     let mut hub = Hub::default();
@@ -315,7 +315,7 @@ fn reaction_probe(id: &str, command: &str, expected: &str) -> Result<()> {
             ensure!(hub.client.is_some(), "测试扩展提前断开");
             if !ready {
                 ensure!(hub.reaction.take().is_none(), "命令阶段出现意外动作");
-                println!("READY {id}");
+                writeln!(std::io::stdout(), "READY {id}")?;
                 std::io::stdout().flush()?;
                 ready = true;
             } else if let Some((actual, _)) = hub.reaction.take() {
@@ -326,11 +326,12 @@ fn reaction_probe(id: &str, command: &str, expected: &str) -> Result<()> {
                         && hub.client.is_none()
                         && hub.reaction.is_none()
                 );
-                println!(
+                writeln!(
+                    std::io::stdout(),
                     "PASS {id} reaction={expected} bytes={} digest={:x} switched=true",
                     body.len(),
                     Sha256::digest(body.as_bytes())
-                );
+                )?;
                 return Ok(());
             }
         }
@@ -374,7 +375,10 @@ pub fn probe() -> Result<()> {
             if d.active {
                 active_frames += 1;
             } else if active_frames > 0 {
-                println!("PASS {id} returned to idle after {active_frames} frames {last_notice:?}");
+                writeln!(
+                    std::io::stdout(),
+                    "PASS {id} returned to idle after {active_frames} frames {last_notice:?}"
+                )?;
                 return Ok(());
             } else {
                 bail!("扩展未进入活动状态 {last_notice:?}")
@@ -391,10 +395,14 @@ pub fn probe() -> Result<()> {
         if expected.is_some() && frames >= 12
             || expected.is_none() && (text.is_none() || d.active || last_notice.is_some())
         {
-            println!(
+            writeln!(
+                std::io::stdout(),
                 "PASS {} active={} animation={:?} frames={frames} {:?}",
-                id, d.active, d.animation, last_notice
-            );
+                id,
+                d.active,
+                d.animation,
+                last_notice
+            )?;
             return Ok(());
         }
         if Instant::now() >= until {
