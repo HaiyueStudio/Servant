@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod activity;
+mod appearance;
 mod avatar;
 mod bridge;
 mod browser;

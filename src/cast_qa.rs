@@ -27,7 +27,7 @@ impl Probe {
         }
         let phase = std::env::args().nth(2).context("missing test phase")?;
         let dir = std::env::temp_dir().join("pet-avatar-fixture");
-        if phase == "install" || phase == "safe" {
+        if phase == "appearance" || phase == "install" || phase == "safe" {
             std::fs::create_dir(&dir)?;
             std::fs::write(dir.join("fixture"), b"offline-avatar-only")?;
         }
@@ -216,6 +216,23 @@ impl Probe {
             ("restore", 8) => {
                 ensure!(skin == S && id.starts_with("pet-") && n == 1 && m.installed.len() == 3);
                 return Ok(Step::Done);
+            }
+            ("appearance", 0 | 1 | 2) => {
+                let expected = if i == 1 { M } else { W };
+                ensure!(skin == expected && m.appearance.as_deref() == Some("servant.hya 1.0.0"));
+                ensure!(id == if i == 1 { "maple" } else { "whale" });
+                println!(
+                    "P08 appearance {id} {skin} {}",
+                    m.appearance.as_deref().unwrap()
+                );
+                if i == 2 {
+                    return Ok(Step::Done);
+                }
+                Op::Switch(if i == 0 {
+                    "maple".into()
+                } else {
+                    "whale".into()
+                })
             }
             ("safe", 0) => {
                 ensure!(skin.is_empty() && m.installed.is_empty());

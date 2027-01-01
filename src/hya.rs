@@ -61,6 +61,13 @@ pub struct Clip {
     pos: Track<2>,
 }
 impl Clip {
+    pub(crate) fn set_rate(&mut self, rate: f32) {
+        debug_assert!((0.6..=1.5).contains(&rate));
+        self.duration /= rate;
+        for t in self.uv.times.iter_mut().chain(&mut self.pos.times) {
+            *t /= rate
+        }
+    }
     pub fn is_loop(&self) -> bool {
         self.looping
     }

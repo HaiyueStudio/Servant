@@ -30,6 +30,7 @@ impl Op {
     }
 }
 pub struct Menu {
+    pub appearance: Option<String>,
     pub profiles: Vec<(String, String)>,
     pub installed: Vec<(String, String, bool, bool)>,
     pub available: Vec<String>,
@@ -191,9 +192,14 @@ impl Catalog {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
         let character = || roles::profile(&actor, &name);
-        let (pack, library) = if let Some(b) = &pending {
+        let decode = |b: &Bundle| -> Result<_> {
+            let (pack, mut library) = b.decode(character()?)?;
+            let provider = crate::appearance::apply(&self.root, &b.id, &b.version, &mut library);
+            Ok((pack, library, provider))
+        };
+        let (pack, library, appearance) = if let Some(b) = &pending {
             skin = b.id.clone();
-            b.decode(character()?)?
+            decode(b)?
         } else {
             let disabled: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM disabled WHERE id=?)",
@@ -202,7 +208,7 @@ impl Catalog {
             )?;
             let load = |slot| {
                 ensure!(!disabled, "形象已停用");
-                get(&tx, &skin, slot)?.decode(character()?)
+                decode(&get(&tx, &skin, slot)?)
             };
             match load(0) {
                 Ok(v) => v,
@@ -213,7 +219,7 @@ impl Catalog {
                         skin.clear();
                         let pack = Pack::reserve(character()?)?;
                         let lib = avatar::basic(&pack);
-                        (pack, lib)
+                        (pack, lib, None)
                     }
                 },
             }
@@ -228,6 +234,7 @@ impl Catalog {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let menu = Menu {
+            appearance,
             installed,
             profiles,
             available: avatar::sources(&self.root),
