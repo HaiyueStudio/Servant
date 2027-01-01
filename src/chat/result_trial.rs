@@ -9,6 +9,7 @@ pub(crate) struct Trial {
     step: u8,
     next: Instant,
     during_reply: bool,
+    report: Option<String>,
     frames: usize,
     started: Instant,
 }
@@ -41,11 +42,21 @@ impl Trial {
                 && root.join("fixture-only").is_file(),
             "requires disposable result fixture"
         );
+        let marker = root.join("with-report");
+        let report = if marker.is_file() {
+            ensure!(marker.metadata()?.len() <= 96);
+            let game = std::fs::read_to_string(marker)?;
+            ensure!(!game.is_empty() && game.chars().all(|c| c.is_alphanumeric() || c == '-'));
+            Some(game)
+        } else {
+            None
+        };
         let now = Instant::now();
         Ok(Self {
             step: 0,
             next: now,
             during_reply: false,
+            report,
             frames: 0,
             started: now,
         })
@@ -177,6 +188,42 @@ impl Trial {
                         && chat.turns == 1,
                     "foreground result"
                 );
+                if let Some(game) = &self.report {
+                    ensure!(
+                        chat.tools
+                            .route(&format!("/play 学习报告 {game}"), &memory.scope)?
+                    );
+                    delay = 40;
+                }
+            }
+            12 => {
+                if let Some(game) = &self.report {
+                    if nav.total == 1 {
+                        return Ok(false);
+                    }
+                    let pane = read(chat.result_pane);
+                    let trained = role.id == "whale";
+                    ensure!(
+                        nav.position == Some(2)
+                            && nav.total == 2
+                            && pane.contains(&format!("{game} · 学习报告"))
+                            && pane.contains("尚无有效对局")
+                            && pane.contains("暂无训练记录") != trained
+                            && pane.contains("留出 ") == trained
+                            && !pane.contains("TRAY_REAL")
+                            && !chat.history.contains("学习报告")
+                            && !chat.last_answer.contains("学习报告")
+                            && !read(chat.output).contains("学习报告")
+                            && read(chat.input) == "仅保留草稿"
+                            && chat.turns == 1,
+                        "wrong scoped learning report for {}",
+                        role.id
+                    );
+                    marker("report", chat.hwnd)?;
+                    delay = 600;
+                }
+            }
+            13 => {
                 let notes: i64 = memory
                     .db
                     .query_row("SELECT count(*) FROM note", [], |r| r.get(0))?;
