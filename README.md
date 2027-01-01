@@ -24,6 +24,20 @@
 - [形象加载](src/cast.rs) 负责形象安装、版本与档案绑定。动作通过 [语义表](src/daily.rs) 解析，角色可自行提供不同表现。
 - [任务桥接](harness/README.md) 和 [工作来源](src/feeds.rs) 独立于前台扩展。宿主不要求安装任何游戏或连接任何游戏仓库。
 
+## 本地形象管理接口
+
+本地管理工具可以通过原生程序的 --appearance 接口读取安装状态、预览动作和提交变更。程序从当前 LOCALAPPDATA 对应的角色注册表解析已安装的声明与素材。以下示例使用现有档案，只显示摘要。
+
+    $pet = './dist/HaiyuePet.exe'
+    $state = & $pet --appearance status | ConvertFrom-Json
+    $state.assets
+    & $pet --appearance reel-asset haiyue.whale think | ConvertFrom-Json | Select-Object name, action, duration, fallback
+
+- status 返回 gallery_api、providers、assets、current 和 revision。current 可能为空。revision 用于检测管理界面预览后发生的变化，不代表授权凭证。
+- reel-asset 接受素材 ID 和动作 ID，以只读方式打开注册表并验证当前快照及父插件。reel-source 接受解包目录、依赖声明文件、父插件文件和动作 ID，离线验证后预览，不安装。调用方需事先核对本地来源与文件摘要。预览结果 v=1，png 为 Base64 编码的 768×512 RGBA 图集，frames 提供归一化 uv 和 place。按 duration 秒等距播放，最多 360 个采样点。fallback 列出缺失而使用保底动作的语义名称。
+- 图形管理器在变更命令前加 if-match 和最近读取的 revision。宿主在同一写事务内检查状态。wear-asset 参数依次为新素材 ID、预期的当前档案 ID、预期的原素材 ID，仅修改匹配档案的穿戴。外部写入后请在桌宠菜单刷新。已有的独立安装调用仍可使用不带 if-match 的形式。
+- 画廊、索引和素材留在 Servant-Plugins。内核无须捆绑它们。管理命令是本地程序接口，请勿以聊天文本直接拼接执行。
+
 ## 可选的形象验收
 
 将 `SERVANT_AVATAR_SOURCE` 指向含 `assets/daily/` 原图和 `avatars/` 完整形象包的外部目录后，运行以下命令。GPU 测试还要求将三个包放入 `dist/avatars/`。

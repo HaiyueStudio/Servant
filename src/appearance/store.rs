@@ -1,5 +1,6 @@
 //! Installed provider and asset snapshots share the avatar registry transaction.
 //! Only declarations and bounded HYA/PNG data are accepted. No executable hooks.
+mod reel;
 use super::{Binding, Provider, id, valid_rates, version};
 use crate::{
     avatar::Bundle,
@@ -82,6 +83,13 @@ fn combined(mut parent: Provider, child: Binding, b: &Bundle, lib: &mut Library)
     );
     parent.rates.extend(child.rates);
     parent.apply(lib)
+}
+fn enabled_asset(db: &Connection, asset: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM disabled WHERE id=?)",
+        [asset],
+        |r| r.get(0),
+    )?)
 }
 fn enabled(db: &Connection, key: &str) -> Result<bool> {
     Ok(db.query_row(
@@ -251,6 +259,11 @@ pub fn rollback_asset(db: &Connection, key: &str) -> Result<()> {
     db.execute("UPDATE skin SET slot=0 WHERE id=? AND slot=1", [key])?;
     Ok(())
 }
+fn stamped(mut state: Value, snapshots: Vec<String>) -> Result<Value> {
+    let revision = hash(&serde_json::to_vec(&(&state, snapshots))?);
+    state["revision"] = json!(revision);
+    Ok(state)
+}
 fn status(db: &Connection) -> Result<Value> {
     let parents = providers(db)?
         .into_iter()
@@ -290,14 +303,49 @@ fn status(db: &Connection) -> Result<Value> {
             "previous":row.get::<_,bool>(4)?,"state":state}),
         );
     }
-    Ok(json!({"providers":parents,"assets":assets}))
+    let current=db.query_row("SELECT actor.id,actor.name,actor.skin FROM actor JOIN active ON actor.id=active.profile WHERE active.singleton=1",[],
+        |r|Ok(json!({"actor":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"skin":r.get::<_,String>(2)?}))).optional()?;
+    // Include rollback slots. An upgrade can change the restoration target
+    // without changing the displayed name or whether a backup exists.
+    let snapshots=db.prepare(
+        "SELECT 'parent:'||id||':'||slot||':'||digest FROM appearance_provider
+         UNION ALL SELECT 'art:'||id||':'||slot||':'||digest FROM skin
+         UNION ALL SELECT 'link:'||asset||':'||slot||':'||digest FROM appearance_binding ORDER BY 1"
+    )?.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<_>>()?;
+    stamped(
+        json!({"providers":parents,"assets":assets,"current":current,"gallery_api":1}),
+        snapshots,
+    )
 }
 pub fn command() -> Result<()> {
     let args = std::env::args().skip(2).collect::<Vec<_>>();
+    if let [cmd, dir, binding, parent, key] = args.as_slice()
+        && cmd == "reel-source"
+    {
+        println!(
+            "{}",
+            reel::source(Path::new(dir), Path::new(binding), Path::new(parent), key)?
+        );
+        return Ok(());
+    }
     let home = crate::pipe::home()?;
     let path = home.join("avatars.sqlite3");
+    if let [cmd, asset, key] = args.as_slice()
+        && cmd == "reel-asset"
+    {
+        regular(&home, true)?;
+        regular(&path, false)?;
+        println!("{}", reel::installed(&path, asset, key)?);
+        return Ok(());
+    }
     if args == ["status"] && !path.try_exists()? {
-        println!("{}", json!({"providers":[],"assets":[]}));
+        println!(
+            "{}",
+            stamped(
+                json!({"providers":[],"assets":[],"current":null,"gallery_api":1}),
+                vec![]
+            )?
+        );
         return Ok(());
     }
     fs::create_dir_all(&home)?;
@@ -312,7 +360,20 @@ pub fn command() -> Result<()> {
     } else {
         rusqlite::TransactionBehavior::Immediate
     })?;
-    if let [cmd, key] = args.as_slice()
+    // Recheck inside the same immediate transaction as the mutation, so the
+    // gallery never applies an earlier confirmation to a changed registry.
+    let operation = if let [condition, revision, tail @ ..] = args.as_slice()
+        && condition == "if-match"
+    {
+        ensure!(
+            revision.len() == 64 && status(&tx)?["revision"] == *revision,
+            "形象状态已变化，请刷新后重新确认"
+        );
+        tail
+    } else {
+        args.as_slice()
+    };
+    if let [cmd, key] = operation
         && matches!(
             cmd.as_str(),
             "remove-asset" | "enable-asset" | "disable-asset" | "rollback-asset"
@@ -320,8 +381,22 @@ pub fn command() -> Result<()> {
     {
         ensure!(managed(&tx, key)?, "请使用原安装方式管理旧版形象");
     }
-    match args.as_slice() {
+    match operation {
         [cmd] if cmd == "status" => {}
+        [cmd, key, actor, outfit] if cmd == "wear-asset" && id(key) => {
+            // Never switch memory scopes from a separate management process.
+            // Refuse a stale dialog if the user switched profile or outfit meanwhile.
+            ensure!(
+                managed(&tx, key)? && enabled_asset(&tx, key)?,
+                "素材包未启用"
+            );
+            let bundle = cast::get(&tx, key, 0)?;
+            let child = binding(&tx, key, 0)?.context("缺少素材依赖")?;
+            ensure!(enabled(&tx, &child.provider)?, "形象插件已停用");
+            check(&tx, &bundle, 0)?;
+            ensure!(tx.execute("UPDATE actor SET skin=? WHERE id=? AND skin=? AND id=(SELECT profile FROM active WHERE singleton=1)",
+                (key,actor,outfit))?==1,"当前角色或穿戴已变化，请刷新");
+        }
         [cmd, file] if cmd == "install-provider" => {
             install_provider(&tx, &read(Path::new(file), 8192)?)?
         }

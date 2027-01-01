@@ -1,6 +1,6 @@
 [package]
 name = "haiyue-pet"
-version = "0.41.0"
+version = "0.41.1"
 default-run = "haiyue-pet"
 edition = "2024"
 publish = false
@@ -17,6 +17,7 @@ crc32fast = "1"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 png = "0.18"
+base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wgpu = { version = "31", default-features = false, features = ["std", "dx12", "wgsl"] }
