@@ -10,6 +10,7 @@ pub(crate) struct Trial {
     next: Instant,
     during_reply: bool,
     report: Option<String>,
+    inbox: bool,
     frames: usize,
     started: Instant,
 }
@@ -51,12 +52,15 @@ impl Trial {
         } else {
             None
         };
+        let inbox = root.join("with-inbox").is_file();
+        ensure!(!inbox || report.is_some());
         let now = Instant::now();
         Ok(Self {
             step: 0,
             next: now,
             during_reply: false,
             report,
+            inbox,
             frames: 0,
             started: now,
         })
@@ -72,7 +76,7 @@ impl Trial {
     }
     pub fn tick(&mut self, chat: &mut Chat, memory: &Memory, role: &Character) -> Result<bool> {
         ensure!(
-            self.started.elapsed() < Duration::from_secs(16),
+            self.started.elapsed() < Duration::from_secs(if self.inbox { 23 } else { 16 }),
             "result trial stalled at {}",
             self.step
         );
@@ -188,6 +192,26 @@ impl Trial {
                         && chat.turns == 1,
                     "foreground result"
                 );
+                if self.inbox {
+                    ensure!(
+                        chat.tools
+                            .route("/tools 后台监听 result-fixture", &memory.scope)?
+                    );
+                    delay = 50;
+                }
+            }
+            12 => {
+                if self.inbox {
+                    if nav.total < 2 {
+                        return Ok(false);
+                    }
+                    ensure!(
+                        chat.tools.listening()
+                            && chat.tools.source() == Some("tools")
+                            && read(chat.result_pane).contains("result-fixture · 待取 0 封"),
+                        "subscription failed"
+                    );
+                }
                 if let Some(game) = &self.report {
                     ensure!(
                         chat.tools
@@ -196,16 +220,17 @@ impl Trial {
                     delay = 40;
                 }
             }
-            12 => {
+            13 => {
                 if let Some(game) = &self.report {
-                    if nav.total == 1 {
+                    let expected = if self.inbox { 3 } else { 2 };
+                    if nav.total < expected {
                         return Ok(false);
                     }
                     let pane = read(chat.result_pane);
                     let trained = role.id == "whale";
                     ensure!(
-                        nav.position == Some(2)
-                            && nav.total == 2
+                        nav.position == Some(expected)
+                            && nav.total == expected
                             && pane.contains(&format!("{game} · 学习报告"))
                             && pane.contains("尚无有效对局")
                             && pane.contains("暂无训练记录") != trained
@@ -223,7 +248,76 @@ impl Trial {
                     delay = 600;
                 }
             }
-            13 => {
+            14 if self.inbox => {
+                if nav.total < 4 {
+                    return Ok(false);
+                }
+                ensure!(
+                    chat.tools.source() == Some("play")
+                        && chat.tools.listening()
+                        && nav.total == 4
+                        && nav.position == Some(3)
+                        && nav.unread == 1
+                        && read(chat.result_pane).contains("学习报告")
+                        && chat.tools.reaction.is_none(),
+                    "background notice displaced foreground"
+                );
+                press(chat.hwnd, results::NEWER)?;
+            }
+            15 if self.inbox => {
+                let text = read(chat.result_pane);
+                ensure!(
+                    text.contains("result-fixture 有新消息 · 待取 1 封")
+                        && !text.contains("PRIVATE_INBOX")
+                        && read(chat.input) == "仅保留草稿"
+                        && !chat.history.contains("result-fixture")
+                        && chat.tools.source() == Some("play")
+                        && nav.unread == 0,
+                    "count-only notice"
+                );
+                marker("inbox", chat.hwnd)?;
+                delay = 550;
+            }
+            16 if self.inbox => {
+                if role.id == "maple" {
+                    chat.tools.select(20066, &memory.scope)?;
+                } else {
+                    ensure!(chat.tools.route("/tools 后台状态", &memory.scope)?);
+                }
+            }
+            17 if self.inbox => {
+                ensure!(nav.total == 5 && read(chat.result_pane).contains("待取 1 封"));
+                if role.id == "whale" {
+                    chat.tools.select(20065, &memory.scope)?;
+                } else {
+                    ensure!(chat.tools.route("/tools 停止后台监听", &memory.scope)?);
+                }
+            }
+            18 if self.inbox => {
+                ensure!(
+                    nav.total == 6
+                        && !chat.tools.listening()
+                        && chat.tools.source() == Some("play")
+                        && read(chat.result_pane).contains("后台监听已停止")
+                );
+                ensure!(
+                    chat.tools
+                        .route("/tools 后台监听 result-fixture", &memory.scope)?
+                );
+            }
+            19 if self.inbox => {
+                if nav.total < 7 {
+                    return Ok(false);
+                }
+                ensure!(
+                    nav.total == 7
+                        && chat.tools.listening()
+                        && chat.tools.source() == Some("play")
+                        && read(chat.result_pane).contains("待取 1 封")
+                        && !chat.history.contains("后台监听")
+                );
+            }
+            14 | 20 => {
                 let notes: i64 = memory
                     .db
                     .query_row("SELECT count(*) FROM note", [], |r| r.get(0))?;
@@ -238,6 +332,7 @@ impl Trial {
                 ensure!(
                     chat.results.nav(false).total == 0
                         && chat.tools.source().is_none()
+                        && !chat.tools.listening()
                         && read(chat.result_pane).is_empty()
                         && chat.history.is_empty()
                         && read(chat.input).is_empty()

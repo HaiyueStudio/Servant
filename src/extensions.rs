@@ -1,5 +1,6 @@
 //! One foreground extension at a time. Only explicit menu and slash commands
 //! can start a process. Never forward ordinary chat, notes or task history.
+mod inbox;
 use crate::{
     bridge::Process,
     daily::{Action, Library, SEMANTICS},
@@ -58,6 +59,9 @@ impl Registration {
         Ok(s)
     }
     fn launch(&self, cancel: Arc<AtomicBool>) -> Result<Process> {
+        self.launch_channel(cancel, false)
+    }
+    fn launch_channel(&self, cancel: Arc<AtomicBool>, inbox: bool) -> Result<Process> {
         let exe = &self.executable;
         regular(exe, false)?;
         let mut f = fs::OpenOptions::new().read(true).share_mode(1).open(exe)?;
@@ -67,10 +71,18 @@ impl Registration {
             format!("{:x}", h.finalize()) == self.sha256,
             "扩展程序已更改，请重新审核安装"
         );
-        let manifest = json!({"id":self.id,"version":self.version,"permissions":["presentation.suggest","command.explicit","actor.scope"],"provides":[{"name":"desktop.extension","major":1,"method":"desktop.request"}]});
+        let manifest = if inbox {
+            json!({"id":self.id,"version":self.version,"permissions":["inbox.counts","actor.scope"],
+                "provides":[{"name":"desktop.inbox","major":1,"method":"desktop.inbox"}]})
+        } else {
+            json!({"id":self.id,"version":self.version,"permissions":["presentation.suggest","command.explicit","actor.scope"],"provides":[{"name":"desktop.extension","major":1,"method":"desktop.request"}]})
+        };
         let mut cmd = Command::new(exe);
         cmd.current_dir(exe.parent().context("目录")?)
             .arg("--stdio");
+        if inbox {
+            cmd.arg("--inbox");
+        }
         Process::connect(cmd, &manifest, false, cancel)
     }
 }
@@ -192,6 +204,7 @@ pub struct Hub {
     pub display: Display,
     pub reaction: Option<(Action, String)>,
     client: Option<Client>,
+    inbox: inbox::Inbox,
     ids: std::cell::RefCell<Vec<String>>,
 }
 impl Hub {
@@ -218,18 +231,48 @@ impl Hub {
         }
         if self.client.is_some() {
             unsafe {
-                AppendMenuW(m, MF_STRING, 20064, windows_sys::core::w!("停止当前扩展"));
+                AppendMenuW(m, MF_STRING, 20064, windows_sys::core::w!("停止前台扩展"));
+            }
+        }
+        if let Some(status) = self.inbox.menu_label() {
+            let label = crate::panel::wide(&status);
+            unsafe {
+                AppendMenuW(m, MF_STRING, 20066, label.as_ptr());
+            }
+        }
+        if let Some(id) = self.inbox.id() {
+            let label = crate::panel::wide(&format!("停止后台监听 · /{id}"));
+            unsafe {
+                AppendMenuW(m, MF_STRING, 20065, label.as_ptr());
             }
         }
     }
+    pub fn listening(&self) -> bool {
+        self.inbox.id().is_some()
+    }
+    pub fn inbox_tick(&mut self, scope: Option<&str>) -> Option<(String, bool)> {
+        self.inbox.tick(scope)
+    }
     pub fn clear(&mut self) {
+        self.inbox = Default::default();
+        self.clear_foreground();
+    }
+    fn clear_foreground(&mut self) {
         self.client = None;
         self.display = Default::default();
         self.reaction = None;
     }
     pub fn select(&mut self, i: usize, scope: &str) -> Result<()> {
+        if i == 20066 {
+            self.inbox.status(scope);
+            return Ok(());
+        }
+        if i == 20065 {
+            self.inbox.stop(scope);
+            return Ok(());
+        }
         if i == 20064 {
-            self.clear();
+            self.clear_foreground();
             return Ok(());
         }
         let id = self
@@ -241,13 +284,20 @@ impl Hub {
         self.send(&id, scope, "")
     }
     fn send(&mut self, id: &str, scope: &str, text: &str) -> Result<()> {
+        if self.client.as_ref().is_some_and(|c| c.scope != scope) {
+            self.clear();
+        }
+        self.inbox.bind(Some(scope));
+        if self.inbox.route(id, scope, text)? {
+            return Ok(());
+        }
         let reg = Registration::load(id).context("扩展未注册")?;
         if !self
             .client
             .as_ref()
             .is_some_and(|c| c.id == id && c.scope == scope)
         {
-            self.clear();
+            self.clear_foreground();
             self.client = Some(Client::start(reg, scope)?);
         }
         let req = if text.is_empty() {
@@ -277,6 +327,7 @@ impl Hub {
         self.client.as_ref().map(|client| client.id.as_str())
     }
     pub fn tick(&mut self, scope: Option<&str>) -> Option<String> {
+        self.inbox.bind(scope);
         let c = self.client.as_mut()?;
         if scope != Some(&c.scope) {
             self.clear();
@@ -303,7 +354,7 @@ impl Hub {
                     Ok(Err(e)) => format!("扩展停止 · {e:#}"),
                     _ => "扩展连接断开".into(),
                 };
-                self.clear();
+                self.clear_foreground();
                 Some(message)
             }
         }
@@ -356,6 +407,13 @@ pub fn probe() -> Result<()> {
     ensure!(valid_id(&id), "扩展名称无效");
     let text = std::env::args().nth(3);
     let expected = std::env::args().nth(4);
+    if expected.as_deref() == Some("--with-inbox") {
+        return inbox::probe(
+            &id,
+            text.as_deref().context("需要命令")?,
+            &std::env::args().nth(5).context("需要测试角色")?,
+        );
+    }
     if expected.as_deref() == Some("--until-reaction") {
         return reaction_probe(
             &id,

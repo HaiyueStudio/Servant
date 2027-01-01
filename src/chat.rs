@@ -917,6 +917,9 @@ impl Chat {
             let passive = self.tools.display.background;
             self.result(&source, text, passive);
         }
+        if let Some((text, passive)) = self.tools.inbox_tick(scope) {
+            self.result("后台收件", text, passive);
+        }
     }
     pub(crate) fn stream_busy(&self) -> bool {
         self.pending || self.stream.active()

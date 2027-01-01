@@ -1308,7 +1308,7 @@ pub fn run(smoke: bool) -> Result<()> {
                                 report(&e.to_string());
                             }
                         }
-                        id @ 20000..=20064 if !isolated && !safe => {
+                        id @ 20000..=20066 if !isolated && !safe => {
                             if let Some(db) = memory.as_ref()
                                 && let Err(e) = chat.tools.select(id as usize, &db.scope)
                             {
