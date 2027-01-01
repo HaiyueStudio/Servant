@@ -1,0 +1,18 @@
+[package]
+name = "pet-forge-agent"
+version = "0.7.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wat = {version="=1.264.0",default-features=false}
+serde_json = "1"
+
+[profile.release]
+strip = true
+opt-level = "s"
+lto = true
+panic = "abort"

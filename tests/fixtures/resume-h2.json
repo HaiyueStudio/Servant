@@ -1,0 +1,37 @@
+[
+  {
+    "key": "sample",
+    "revision": 1,
+    "task_done": true,
+    "review_ready": false,
+    "withdrawn": false
+  },
+  {
+    "key": "sample",
+    "revision": 2,
+    "task_done": true,
+    "review_ready": true,
+    "withdrawn": false
+  },
+  {
+    "key": "sample",
+    "revision": 2,
+    "task_done": true,
+    "review_ready": true,
+    "withdrawn": false
+  },
+  {
+    "key": "sample",
+    "revision": 3,
+    "task_done": true,
+    "review_ready": true,
+    "withdrawn": false
+  },
+  {
+    "key": "sample",
+    "revision": 4,
+    "task_done": true,
+    "review_ready": true,
+    "withdrawn": true
+  }
+]

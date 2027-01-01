@@ -1,0 +1,101 @@
+[
+  {
+    "name": "pet_say",
+    "version": "1.0.0",
+    "permission": "present.say",
+    "effect": "显示短文字",
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 72
+        }
+      },
+      "required": [
+        "text"
+      ]
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "accepted"
+      ]
+    },
+    "sample": {
+      "text": "你好呀"
+    }
+  },
+  {
+    "name": "pet_wave",
+    "version": "1.0.0",
+    "permission": "present.wave",
+    "effect": "播放挥手动画",
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {},
+      "required": []
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "accepted"
+      ]
+    },
+    "sample": {}
+  },
+  {
+    "name": "pet_point",
+    "version": "1.0.0",
+    "permission": "present.point",
+    "effect": "显示方向箭头",
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "direction": {
+          "type": "string",
+          "enum": [
+            "up",
+            "down",
+            "left",
+            "right"
+          ]
+        }
+      },
+      "required": [
+        "direction"
+      ]
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "accepted"
+      ]
+    },
+    "sample": {
+      "direction": "right"
+    }
+  }
+]

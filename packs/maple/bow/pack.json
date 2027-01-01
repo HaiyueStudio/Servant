@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "role": "maple",
+  "name": "午后问候",
+  "atlas": "maple.png",
+  "idle": "maple-idle.hya",
+  "wave": "maple-wave.hya",
+  "extra": "bow.hya",
+  "action": "鞠躬致意"
+}

@@ -1,0 +1,49 @@
+[package]
+name = "haiyue-pet"
+version = "0.41.0"
+default-run = "haiyue-pet"
+edition = "2024"
+publish = false
+
+[dependencies]
+cordis = { package = "cordis-rs", version = "=0.11.1" }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+wry = { version = "0.58.2", default-features = false }
+url = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-segmentation = "1.12"
+anyhow = "1"
+crc32fast = "1"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wgpu = { version = "31", default-features = false, features = ["std", "dx12", "wgsl"] }
+raw-window-handle = "0.6"
+windows-sys = {version = "0.61", features = ["Win32_Foundation","Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging","Win32_UI_HiDpi","Win32_UI_Input_KeyboardAndMouse","Win32_System_StationsAndDesktops","Win32_System_SystemInformation","Win32_System_LibraryLoader","Win32_System_SystemServices","Win32_UI_Controls","Win32_UI_Controls_Dialogs","Win32_System_WindowsProgramming","Win32_System_RemoteDesktop","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_System_Com","Win32_Security_Authorization","Win32_Security_Isolation","Win32_System_IO","Win32_System_Threading","Win32_System_JobObjects","Win32_Security_Cryptography","Win32_System_Pipes","Win32_Storage_FileSystem","Win32_System_Diagnostics_Debug"]}
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+tiktoken-rs = "0.12.1"
+
+wasmi = {version="1", default-features=false, features=["std"]}
+sha2 = "0.10"
+
+wat="1"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+
+[[bin]]
+name = "work-resume"
+path = "src/resume.rs"
+
+[[bin]]
+name = "work-source"
+path = "src/source_entry.rs"
+
+[[bin]]
+name = "example-feed"
+path = "src/example_feed.rs"

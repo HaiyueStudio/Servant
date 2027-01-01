@@ -1,0 +1,191 @@
+[
+  {
+    "step": "baseline",
+    "restart": false,
+    "request_cursor": null,
+    "result": {
+      "baseline": true,
+      "next_cursor": "c1",
+      "items": [
+        {
+          "key": "demo-7",
+          "revision": 1,
+          "state": "waiting",
+          "title": "示例任务",
+          "next": "等待结果",
+          "evidence": [
+            "demo-a"
+          ]
+        }
+      ]
+    },
+    "expect": {
+      "revision": 1,
+      "state": "waiting",
+      "candidate_count": 0,
+      "cursor": "c1"
+    }
+  },
+  {
+    "step": "ready",
+    "restart": false,
+    "request_cursor": "c1",
+    "result": {
+      "baseline": false,
+      "next_cursor": "c2",
+      "items": [
+        {
+          "key": "demo-7",
+          "revision": 2,
+          "state": "actionable",
+          "title": "示例任务",
+          "next": "核对结果",
+          "evidence": [
+            "demo-b"
+          ]
+        }
+      ]
+    },
+    "expect": {
+      "revision": 2,
+      "state": "actionable",
+      "candidate_count": 1,
+      "cursor": "c2"
+    }
+  },
+  {
+    "step": "restart_and_duplicate",
+    "restart": true,
+    "request_cursor": "c2",
+    "result": {
+      "baseline": false,
+      "next_cursor": "c3",
+      "items": [
+        {
+          "key": "demo-7",
+          "revision": 2,
+          "state": "actionable",
+          "title": "示例任务",
+          "next": "核对结果",
+          "evidence": [
+            "demo-b"
+          ]
+        }
+      ]
+    },
+    "expect": {
+      "revision": 2,
+      "state": "actionable",
+      "candidate_count": 1,
+      "cursor": "c3"
+    }
+  },
+  {
+    "step": "withdraw",
+    "restart": false,
+    "request_cursor": "c3",
+    "result": {
+      "baseline": false,
+      "next_cursor": "c4",
+      "items": [
+        {
+          "key": "demo-7",
+          "revision": 3,
+          "state": "withdrawn",
+          "title": "示例任务",
+          "next": "等待新结果",
+          "evidence": [
+            "demo-c"
+          ]
+        }
+      ]
+    },
+    "expect": {
+      "revision": 3,
+      "state": "withdrawn",
+      "candidate_count": 1,
+      "cursor": "c4"
+    }
+  },
+  {
+    "step": "late",
+    "restart": false,
+    "request_cursor": "c4",
+    "result": {
+      "baseline": false,
+      "next_cursor": "c5",
+      "items": [
+        {
+          "key": "demo-7",
+          "revision": 2,
+          "state": "actionable",
+          "title": "示例任务",
+          "next": "核对结果",
+          "evidence": [
+            "demo-b"
+          ]
+        }
+      ]
+    },
+    "expect": {
+      "revision": 3,
+      "state": "withdrawn",
+      "candidate_count": 1,
+      "cursor": "c5"
+    }
+  },
+  {
+    "step": "ready_again",
+    "restart": false,
+    "request_cursor": "c5",
+    "result": {
+      "baseline": false,
+      "next_cursor": "c6",
+      "items": [
+        {
+          "key": "demo-7",
+          "revision": 4,
+          "state": "actionable",
+          "title": "示例任务",
+          "next": "核对新结果",
+          "evidence": [
+            "demo-d"
+          ]
+        }
+      ]
+    },
+    "expect": {
+      "revision": 4,
+      "state": "actionable",
+      "candidate_count": 2,
+      "cursor": "c6"
+    }
+  },
+  {
+    "step": "finish",
+    "restart": false,
+    "request_cursor": "c6",
+    "result": {
+      "baseline": false,
+      "next_cursor": "c7",
+      "items": [
+        {
+          "key": "demo-7",
+          "revision": 5,
+          "state": "done",
+          "title": "示例任务",
+          "next": "无需操作",
+          "evidence": [
+            "demo-e"
+          ]
+        }
+      ]
+    },
+    "expect": {
+      "revision": 5,
+      "state": "done",
+      "candidate_count": 2,
+      "cursor": "c7"
+    }
+  }
+]

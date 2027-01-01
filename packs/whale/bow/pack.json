@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "role": "whale",
+  "name": "午后问候",
+  "atlas": "atlas.png",
+  "idle": "idle.hya",
+  "wave": "wave.hya",
+  "extra": "bow.hya",
+  "action": "鞠躬致意"
+}

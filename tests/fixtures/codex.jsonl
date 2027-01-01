@@ -1,0 +1,6 @@
+{"session_id":"019abcd0-0001-0002-0003-012345678910","turn_id":"turn-qa-1","hook_event_name":"UserPromptSubmit","cwd":"D:\\private-workspace","prompt":"DO_NOT_FORWARD","tool_input":{"text":"DO_NOT_FORWARD"}}
+{"session_id":"019abcd0-0001-0002-0003-012345678910","turn_id":"turn-qa-1","hook_event_name":"PreToolUse","cwd":"D:\\private-workspace","prompt":"DO_NOT_FORWARD","tool_input":{"text":"DO_NOT_FORWARD"}}
+{"session_id":"019abcd0-0001-0002-0003-012345678910","turn_id":"turn-qa-1","hook_event_name":"PermissionRequest","cwd":"D:\\private-workspace","prompt":"DO_NOT_FORWARD","tool_input":{"text":"DO_NOT_FORWARD"}}
+{"session_id":"019abcd0-0001-0002-0003-012345678910","turn_id":"turn-qa-1","hook_event_name":"PostToolUse","cwd":"D:\\private-workspace","prompt":"DO_NOT_FORWARD","tool_input":{"text":"DO_NOT_FORWARD"}}
+{"session_id":"019abcd0-0001-0002-0003-012345678910","turn_id":"turn-qa-1","hook_event_name":"Stop","cwd":"D:\\private-workspace","prompt":"DO_NOT_FORWARD","tool_input":{"text":"DO_NOT_FORWARD"}}
+{"session_id":"019abcd0-0001-0002-0003-012345678910","turn_id":"turn-qa-2","hook_event_name":"Interrupt","cwd":"D:\\private-workspace","prompt":"DO_NOT_FORWARD","tool_input":{"text":"DO_NOT_FORWARD"}}

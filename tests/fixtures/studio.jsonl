@@ -1,0 +1,6 @@
+{"v":1,"source":"studio","seq":1,"project":"project-a","connected":true,"rows":[{"id":"old","session":"s0","turn":"t0","state":"completed"}],"notices":[]}
+{"v":1,"source":"studio","seq":2,"project":"project-a","connected":true,"rows":[{"id":"a","session":"s1","turn":"t1","state":"running"},{"id":"b","session":"s2","turn":"t2","state":"blocked"},{"id":"c","session":"s3","turn":"t3","state":"waiting"}],"notices":[]}
+{"v":1,"source":"studio","seq":3,"project":"project-a","connected":true,"rows":[{"id":"a","session":"s1","turn":"t1","state":"completed"},{"id":"b","session":"s2","turn":"t2","state":"blocked"},{"id":"c","session":"s3","turn":"t3","state":"waiting"}],"notices":["a"]}
+{"v":1,"source":"studio","seq":4,"project":"project-a","connected":true,"rows":[{"id":"a","session":"s1","turn":"t1","state":"completed"},{"id":"b","session":"s2","turn":"t2","state":"failed"},{"id":"c","session":"s3","turn":"t3","state":"cancelled"}],"notices":["a"]}
+{"v":1,"source":"studio","seq":5,"project":"project-a","connected":true,"rows":[{"id":"b","session":"s2","turn":"t2","state":"failed"}],"notices":[]}
+{"v":1,"source":"studio","seq":6,"project":"project-a","connected":false,"rows":[],"notices":[]}
