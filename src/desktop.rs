@@ -495,10 +495,17 @@ pub fn run(smoke: bool) -> Result<()> {
         demo || (!smoke && std::env::args().nth(1).as_deref() == Some("--open-workshop"));
     let bench = std::env::args().nth(1).as_deref() == Some("--idle-bench");
     let preflight = std::env::args().nth(1).as_deref() == Some("--update-probe");
+    let mut result_trial = std::env::args()
+        .any(|s| s == "--results-test")
+        .then(crate::chat::result_trial::Trial::new)
+        .transpose()?;
     let speech_test = std::env::args().any(|s| s == "--speech-test");
     let typing_test = std::env::args().any(|s| s == "--typing-test");
     let typing_demo = typing_test || std::env::args().any(|s| s == "--typing-demo");
-    let speech_demo = typing_demo || speech_test || std::env::args().any(|s| s == "--speech-demo");
+    let speech_demo = result_trial.is_some()
+        || typing_demo
+        || speech_test
+        || std::env::args().any(|s| s == "--speech-demo");
     let daily_test = std::env::args().nth(1).as_deref() == Some("--daily-test");
     let daily_demo = daily_test || std::env::args().nth(1).as_deref() == Some("--daily-demo");
     let mut qa = crate::cast_qa::Probe::from_args()?;
@@ -556,7 +563,7 @@ pub fn run(smoke: bool) -> Result<()> {
         .as_ref()
         .and_then(|m| m.journal.selected().ok())
         .unwrap_or_else(|| {
-            if typing_demo && std::env::args().any(|s| s == "--maple") {
+            if (typing_demo || result_trial.is_some()) && std::env::args().any(|s| s == "--maple") {
                 "maple".into()
             } else {
                 "whale".into()
@@ -642,7 +649,16 @@ pub fn run(smoke: bool) -> Result<()> {
     if interactive {
         character.display_name.push_str(" (Pet QA)");
     }
-    let mut memory = if let Some(q) = &qa {
+    let mut memory = if result_trial.is_some() {
+        ensure!(
+            !library.sheets.is_empty(),
+            "result trial requires avatar assets"
+        );
+        Some(Memory::open(
+            std::path::Path::new(":memory:"),
+            &format!("{}/fixture", character.id),
+        )?)
+    } else if let Some(q) = &qa {
         Some(q.memory(&character.id)?)
     } else if isolated {
         Some(Memory::open(
@@ -1564,13 +1580,20 @@ pub fn run(smoke: bool) -> Result<()> {
                             }
                         }
                     }
-                    if let Some(text) = chat.tools.tick(memory.as_ref().map(|m| m.scope.as_str())) {
-                        chat.local_notice(text);
-                    }
+                    chat.tick_extension(memory.as_ref().map(|m| m.scope.as_str()));
                     if chat.poll(&character.display_name, memory.as_ref())
                         && let Some(ref m) = memory
                     {
                         let _ = panel.stats(m);
+                    }
+                    if let Some(trial) = result_trial.as_mut()
+                        && trial.tick(
+                            &mut chat,
+                            memory.as_ref().context("no fixture memory")?,
+                            &character,
+                        )?
+                    {
+                        break;
                     }
                     if typing_test && start.elapsed().as_secs_f32() > 9. {
                         let q = chat.quick.as_ref().unwrap();
@@ -1866,8 +1889,13 @@ pub fn run(smoke: bool) -> Result<()> {
                         .zip(extra.as_ref())
                         .is_some_and(|(s, (_, clip))| s.elapsed().as_secs_f32() < clip.duration);
                     let blocked = moving || drag.is_some() || active_wave || active_pack;
-                    let can_notify =
-                        !chat.quick_open() && !chat.waiting() && IsWindowVisible(chat.hwnd) == 0;
+                    let can_notify = !quiet
+                        && !chat.quick_open()
+                        && !chat.stream_busy()
+                        && IsWindowVisible(chat.hwnd) == 0;
+                    if quiet {
+                        chat.tools.reaction = None;
+                    }
                     let cue = &chat.tools.display;
                     let playing = cue.active;
                     let allowed = !isolated
@@ -1935,6 +1963,15 @@ pub fn run(smoke: bool) -> Result<()> {
                         daily.interrupt(now);
                         interacted = now;
                         Some(cue)
+                    } else if !blocked
+                        && !playing
+                        && !quiet
+                        && !wardrobe.options.reduce
+                        && let Some(pose) = chat.result_pose(now, &character, &library)
+                    {
+                        daily.interrupt(now);
+                        interacted = now;
+                        Some(pose)
                     } else if let Some((owner, at, k)) = &cheer
                         && *owner == character.id
                         && !blocked
@@ -2028,6 +2065,9 @@ pub fn run(smoke: bool) -> Result<()> {
                             last_mask = Some(marker);
                         }
                         last_pose = Some((pose, n));
+                        if let Some(trial) = result_trial.as_mut() {
+                            trial.frame(reaction.map(|r| r.0), &character);
+                        }
                         if typing_test && reaction.is_some_and(|(k, _)| k == Reaction::Typing) {
                             let cell = (pose.uv[0] * 3.).round() as u8
                                 + 3 * (pose.uv[1] * 2.).round() as u8;

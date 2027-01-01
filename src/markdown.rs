@@ -100,10 +100,22 @@ fn escape(out: &mut String, s: &str) {
     }
 }
 
-pub fn rtf(text: &str) -> Vec<u8> {
-    let mut out = String::from(
+fn header() -> String {
+    String::from(
         r"{\rtf1\ansi\deff0\uc1{\fonttbl{\f0\fnil\fcharset134 Microsoft YaHei UI;}{\f1\fmodern Consolas;}}{\colortbl ;\red35\green51\blue84;\red48\green87\blue165;\red235\green241\blue255;\red84\green106\blue142;}\pard\sa80\f0\fs23\cf1 ",
-    );
+    )
+}
+
+/// Read-only local data, never interpreted as Markdown, HTML or RTF.
+pub fn literal(text: &str) -> Vec<u8> {
+    let mut out = header();
+    escape(&mut out, text);
+    out.push_str("}\0");
+    out.into_bytes()
+}
+
+pub fn rtf(text: &str) -> Vec<u8> {
+    let mut out = header();
     let mut lists = Vec::new();
     let mut cell = 0;
     let mut block_break = false;

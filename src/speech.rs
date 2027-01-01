@@ -1,6 +1,9 @@
 //! Native popup pair: a read-only RichEdit bubble and an IME-compatible composer.
 use crate::{
-    chat::read,
+    chat::{
+        read,
+        results::{self, Nav},
+    },
     panel::{COMMAND, put, wide},
 };
 use anyhow::{Result, ensure};
@@ -100,7 +103,17 @@ unsafe extern "system" fn surface(
                 SelectObject(dc, old);
                 DeleteObject(b);
                 let font = SelectObject(dc, SendMessageW(d.hwndItem, WM_GETFONT, 0, 0) as HGDIOBJ);
-                SetTextColor(dc, if main { 0xffffff } else { INK });
+                let disabled = d.itemState & ODS_DISABLED != 0 || IsWindowEnabled(d.hwndItem) == 0;
+                SetTextColor(
+                    dc,
+                    if disabled {
+                        0xb9ada5
+                    } else if main {
+                        0xffffff
+                    } else {
+                        INK
+                    },
+                );
                 SetBkMode(dc, TRANSPARENT as i32);
                 let mut label = wide(&read(d.hwndItem));
                 DrawTextW(
@@ -187,6 +200,9 @@ pub struct Speech {
     send: HWND,
     more: HWND,
     close: HWND,
+    result_buttons: [HWND; 4],
+    nav: Nav,
+    literal: bool,
     font: HFONT,
     dpi: i32,
     pub open: bool,
@@ -267,6 +283,15 @@ impl Speech {
             };
             let title = add(bubble, w!("STATIC"), w!(""), 0, 0x80)?;
             let close = button(bubble, w!("×"), CLOSE)?;
+            let result_buttons = [
+                button(bubble, w!("结果"), results::TOGGLE)?,
+                button(bubble, w!("上一条"), results::OLDER)?,
+                button(bubble, w!("下一条"), results::NEWER)?,
+                button(bubble, w!("清空"), results::CLEAR)?,
+            ];
+            for handle in result_buttons {
+                ShowWindow(handle, SW_HIDE);
+            }
             let rich = add(
                 bubble,
                 w!("RICHEDIT50W"),
@@ -296,6 +321,9 @@ impl Speech {
                 input,
                 rich,
                 close,
+                result_buttons,
+                nav: Nav::default(),
+                literal: false,
                 send,
                 more,
                 dpi: 0,
@@ -392,7 +420,52 @@ impl Speech {
             }
         }
     }
+    pub fn navigation(&mut self, nav: Nav) {
+        if self.nav == nav {
+            return;
+        }
+        let layout_changed = (self.nav.total == 0) != (nav.total == 0)
+            || self.nav.position.is_some() != nav.position.is_some();
+        self.nav = nav;
+        put(self.result_buttons[0], &nav.label());
+        for (id, h) in results::ACTIONS.into_iter().zip(self.result_buttons) {
+            let visible = if id == results::TOGGLE {
+                nav.total > 0
+            } else {
+                nav.position.is_some()
+            };
+            unsafe {
+                ShowWindow(h, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                EnableWindow(h, nav.enabled(id) as i32);
+                InvalidateRect(h, null(), 1);
+            }
+        }
+        // Do not reflow the IME editor on badge-only updates.
+        if layout_changed && self.dpi != 0 {
+            let r = bounds(self.bubble);
+            self.place_header(r.right - r.left, self.dpi);
+        }
+    }
+    pub fn showing_plain(&self) -> bool {
+        self.literal
+    }
+    pub fn forget_body(&mut self) {
+        self.text.clear();
+        self.heading.clear();
+        self.literal = false;
+        put(self.title, "");
+        put(self.rich, "");
+        unsafe {
+            SendMessageW(self.rich, EM_EMPTYUNDOBUFFER, 0, 0);
+        }
+    }
+    pub fn plain(&mut self, title: &str, text: &str) {
+        self.render(title, text, true);
+    }
     pub fn display(&mut self, title: &str, text: &str) {
+        self.render(title, text, false);
+    }
+    fn render(&mut self, title: &str, text: &str, literal: bool) {
         if !self.open {
             return;
         }
@@ -400,7 +473,7 @@ impl Speech {
             put(self.title, title);
             self.heading = title.to_owned();
         }
-        let changed = text != self.text;
+        let changed = literal != self.literal || text != self.text;
         if changed {
             unsafe {
                 let mut old = POINT::default();
@@ -418,7 +491,11 @@ impl Speech {
                 let tail = !text.starts_with(&self.text)
                     || GetScrollInfo(self.rich, SB_VERT, &mut si) == 0
                     || si.nPos + si.nPage as i32 >= si.nMax - 3;
-                let rtf = crate::markdown::rtf(text);
+                let rtf = if literal {
+                    crate::markdown::literal(text)
+                } else {
+                    crate::markdown::rtf(text)
+                };
                 let options = [0u32, 0]; // SETTEXTEX: ST_DEFAULT, ANSI RTF with Unicode escapes
                 SendMessageW(self.rich, WM_SETREDRAW, 0, 0);
                 SendMessageW(
@@ -428,7 +505,9 @@ impl Speech {
                     rtf.as_ptr() as isize,
                 );
                 self.position(true);
-                if tail {
+                if literal {
+                    SendMessageW(self.rich, WM_VSCROLL, SB_TOP as usize, 0);
+                } else if tail {
                     SendMessageW(self.rich, WM_VSCROLL, SB_BOTTOM as usize, 0);
                 } else {
                     SendMessageW(
@@ -441,9 +520,34 @@ impl Speech {
                 SendMessageW(self.rich, WM_SETREDRAW, 1, 0);
                 InvalidateRect(self.rich, null(), 0);
                 self.text = text.to_owned();
+                self.literal = literal;
             }
         } else {
             self.position(false);
+        }
+    }
+    fn place_header(&self, width: i32, dpi: i32) {
+        let scale = |x: i32| x * dpi / 96;
+        let reserve = if self.nav.position.is_some() {
+            288
+        } else if self.nav.total > 0 {
+            148
+        } else {
+            68
+        };
+        place(
+            self.title,
+            scale(15),
+            scale(10),
+            (width - scale(reserve)).max(1),
+            scale(24),
+        );
+        for (h, (offset, w)) in
+            self.result_buttons
+                .into_iter()
+                .zip([(124, 80), (278, 55), (223, 55), (168, 44)])
+        {
+            place(h, width - scale(offset), scale(5), scale(w), scale(30));
         }
     }
     pub fn position(&mut self, measure: bool) {
@@ -482,7 +586,10 @@ impl Speech {
                     0,
                     w!("Microsoft YaHei UI"),
                 );
-                for h in [self.send, self.more, self.input, self.title, self.close] {
+                for h in [self.send, self.more, self.input, self.title, self.close]
+                    .into_iter()
+                    .chain(self.result_buttons)
+                {
                     SendMessageW(h, WM_SETFONT, f as usize, 1);
                 }
                 if !self.font.is_null() {
@@ -511,13 +618,7 @@ impl Speech {
                     scale(63),
                     scale(38),
                 );
-                place(
-                    self.title,
-                    scale(18),
-                    scale(11),
-                    width - scale(68),
-                    scale(24),
-                );
+                self.place_header(width, dpi);
                 place(
                     self.close,
                     width - scale(42),

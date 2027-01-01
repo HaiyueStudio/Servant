@@ -189,6 +189,7 @@ fn main() {
                         | "--web-test"
                         | "--speech-demo"
                         | "--speech-test"
+                        | "--results-test"
                         | "--typing-demo"
                         | "--typing-test"
                         | "--daily-demo"

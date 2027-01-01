@@ -1,3 +1,5 @@
+pub(crate) mod result_trial;
+pub(crate) mod results;
 use crate::{
     conversation::{Effort, Request, Session, Update},
     hya::Atlas,
@@ -7,6 +9,7 @@ use crate::{
     roles::Character,
 };
 use anyhow::{Result, ensure};
+use std::time::Instant;
 use std::{
     ptr::{null, null_mut},
     sync::mpsc::TryRecvError,
@@ -141,7 +144,10 @@ pub struct Chat {
     pub project: String,
     user: String,
     history: String,
-    delayed: std::collections::VecDeque<String>,
+    results: results::Tray,
+    result_pane: HWND,
+    result_label: HWND,
+    feedback: Option<Instant>,
     turns: usize,
     tokens: usize,
     mapped: bool,
@@ -250,9 +256,14 @@ impl Chat {
             };
             let btn = |id, text, x, y, w| add(w!("BUTTON"), text, WS_TABSTOP, id, x, y, w, 33);
             let portrait = add(w!("STATIC"), w!(""), SS_BITMAP, 0, 20, 16, 64, 64)?;
-            let title = add(w!("STATIC"), w!(""), 0, 0, 98, 19, 338, 32)?;
+            let title = add(w!("STATIC"), w!(""), 0x80, 0, 98, 19, 249, 32)?;
             SendMessageW(title, WM_SETFONT, heading as usize, 1);
             let subtitle = add(w!("STATIC"), w!(""), 0, 0, 98, 54, 370, 24)?;
+            btn(results::TOGGLE, w!("结果 0"), 353, 9, 121)?;
+            let result_label = add(w!("STATIC"), w!(""), 0x80, 0, 98, 54, 145, 24)?;
+            btn(results::OLDER, w!("上一条"), 247, 48, 73)?;
+            btn(results::NEWER, w!("下一条"), 325, 48, 73)?;
+            btn(results::CLEAR, w!("清空"), 403, 48, 71)?;
             btn(NEW, w!("新对话"), 484, 9, 102)?;
             btn(QUICK, w!("气泡聊天"), 484, 48, 102)?;
             add(w!("STATIC"), w!("项目代号"), 0, 0, 20, 99, 72, 25)?;
@@ -291,6 +302,26 @@ impl Chat {
                 187,
             )?;
             SendMessageW(output, EM_SETLIMITTEXT, 100000, 0);
+            let result_pane = add(
+                w!("EDIT"),
+                w!(""),
+                edit | ES_READONLY as u32,
+                430,
+                20,
+                141,
+                566,
+                187,
+            )?;
+            SendMessageW(result_pane, EM_SETLIMITTEXT, 65536, 0);
+            for id in results::ACTIONS {
+                let button = GetDlgItem(h, id as i32);
+                EnableWindow(button, 0);
+                if id != results::TOGGLE {
+                    ShowWindow(button, SW_HIDE);
+                }
+            }
+            ShowWindow(result_pane, SW_HIDE);
+            ShowWindow(result_label, SW_HIDE);
             let attach = add(
                 w!("BUTTON"),
                 w!("附带相关记忆（发送前预览）"),
@@ -350,7 +381,10 @@ impl Chat {
                 project: String::new(),
                 user: String::new(),
                 history: String::new(),
-                delayed: Default::default(),
+                results: Default::default(),
+                result_pane,
+                result_label,
+                feedback: None,
                 turns: 0,
                 tokens: 0,
                 mapped: false,
@@ -416,6 +450,7 @@ impl Chat {
             )
     }
     pub fn switch(&mut self, c: &Character, a: &Atlas) {
+        self.tools.clear();
         self.project.clear();
         put(self.scope, "");
         self.reset(true);
@@ -551,7 +586,11 @@ impl Chat {
             }
         }
         self.history.clear();
-        self.delayed.clear();
+        self.results = Default::default();
+        self.feedback = None;
+        if let Some(q) = self.quick.as_mut() {
+            q.forget_body();
+        }
         self.turns = 0;
         self.tokens = 0;
         self.mapped = false;
@@ -563,6 +602,7 @@ impl Chat {
         self.retry = false;
         self.pending = false;
         self.submitted = false;
+        self.refresh_results();
         put(self.output, "");
         if discard {
             put(self.input, "");
@@ -593,6 +633,7 @@ impl Chat {
         isolated: bool,
     ) {
         if let Err(e) = self.action(wp, c, m, panel, isolated) {
+            self.leave_results();
             self.notice = e.to_string();
             put(self.status, &self.notice);
         }
@@ -605,6 +646,10 @@ impl Chat {
         panel: &mut Panel,
         isolated: bool,
     ) -> Result<()> {
+        if results::ACTIONS.contains(&id) {
+            self.result_action(id);
+            return Ok(());
+        }
         // Standard multiline EDIT expects CRLF. Normalize pasted Unix text
         // within this field without opening the user's clipboard.
         if id & 65535 == INPUT && id >> 16 == EN_CHANGE as usize {
@@ -838,6 +883,7 @@ impl Chat {
                 self.stream = Default::default();
                 self.notice.clear();
                 self.pending = true;
+                self.leave_results();
                 if let Some(q) = self.quick.as_mut() {
                     q.set_busy(true);
                 }
@@ -851,11 +897,142 @@ impl Chat {
         Ok(())
     }
     pub fn local_notice(&mut self, text: String) {
-        self.notice = text;
-        put(self.status, &self.notice);
-        if !self.quick_open() {
-            put(self.output, &format!("{}{}", self.history, self.notice));
+        self.result("本机工具", text, false);
+    }
+    pub fn tick_extension(&mut self, scope: Option<&str>) {
+        if let Some(text) = self.tools.tick(scope) {
+            let source = self
+                .tools
+                .source()
+                .map_or_else(|| "本地扩展".into(), |id| format!("扩展 /{id}"));
+            // A visible result panel or badge already represents this notice.
+            // Do not duplicate it later when the conversation is closed.
+            if !self.tools.display.active
+                && (self.stream_busy()
+                    || self.quick_open()
+                    || unsafe { IsWindowVisible(self.hwnd) != 0 })
+            {
+                self.tools.reaction = None;
+            }
+            let passive = self.tools.display.background;
+            self.result(&source, text, passive);
         }
+    }
+    pub(crate) fn stream_busy(&self) -> bool {
+        self.pending || self.stream.active()
+    }
+    fn result(&mut self, source: &str, text: String, passive: bool) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let show = !passive && !self.stream_busy();
+        self.results.push(source, text, show, Instant::now());
+        if show {
+            self.notice.clear();
+            self.feedback = Some(Instant::now());
+            put(
+                self.status,
+                "本地结果仅临时保留 10 分钟。点「回对话」可查看原回复。",
+            );
+        }
+        self.refresh_results();
+    }
+    fn leave_results(&mut self) {
+        self.results.leave();
+        self.feedback = None;
+        self.refresh_results();
+    }
+    fn result_action(&mut self, id: usize) {
+        let now = Instant::now();
+        self.results.expire(now);
+        if self.results.navigate(id, self.stream_busy()) {
+            self.feedback = self.results.selected().map(|_| now);
+            if self.results.selected().is_some() {
+                put(
+                    self.status,
+                    "结果保留 10 分钟。Ctrl+R 返回对话，Ctrl+PageUp / PageDown 翻阅。",
+                );
+            } else if id == results::TOGGLE {
+                put(self.status, "已返回对话。Ctrl+R 可以再次查看本地结果。");
+            }
+            if id == results::CLEAR {
+                put(self.status, "已清空当前临时结果。源文件和项目收件箱保留。");
+            }
+        }
+        self.refresh_results();
+    }
+    fn refresh_results(&mut self) {
+        let nav = self.results.nav(self.stream_busy());
+        let selected = nav.position.is_some();
+        unsafe {
+            for id in results::ACTIONS {
+                let btn = GetDlgItem(self.hwnd, id as i32);
+                if id == results::TOGGLE {
+                    put(btn, &nav.label());
+                } else {
+                    ShowWindow(btn, if selected { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                }
+                EnableWindow(btn, nav.enabled(id) as i32);
+            }
+            ShowWindow(
+                self.output,
+                if selected { SW_HIDE } else { SW_SHOWNOACTIVATE },
+            );
+            ShowWindow(
+                self.subtitle,
+                if selected { SW_HIDE } else { SW_SHOWNOACTIVATE },
+            );
+            ShowWindow(
+                self.result_label,
+                if selected { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            );
+            ShowWindow(
+                self.result_pane,
+                if selected { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            );
+            if let (Some(n), Some(text)) = (nav.position, self.results.selected()) {
+                put(self.result_label, &format!("本地结果 {n}/{}", nav.total));
+                let body = text.replace('\n', "\r\n");
+                if read(self.result_pane) != body {
+                    put(self.result_pane, &body);
+                    SendMessageW(self.result_pane, EM_SETSEL, 0, 0);
+                    SendMessageW(self.result_pane, EM_SCROLLCARET, 0, 0);
+                }
+            } else {
+                put(self.result_pane, "");
+                SendMessageW(self.result_pane, EM_EMPTYUNDOBUFFER, 0, 0);
+            }
+        }
+        if let Some(q) = self.quick.as_mut() {
+            q.navigation(nav);
+            if !q.open || !selected && q.showing_plain() {
+                q.forget_body();
+            }
+        }
+    }
+    pub(crate) fn defer_tool_result(&mut self, status: String) {
+        self.result("本地任务", status, true);
+    }
+    pub fn result_pose(
+        &self,
+        now: Instant,
+        role: &Character,
+        library: &crate::daily::Library,
+    ) -> Option<(crate::daily::Action, crate::hya::Pose)> {
+        use crate::{daily::Action, roles::ResultGesture};
+        let age = now.saturating_duration_since(self.feedback?).as_secs_f32();
+        if self.stream_busy()
+            || self.results.selected().is_none()
+            || (!self.quick_open() && unsafe { IsWindowVisible(self.hwnd) == 0 })
+        {
+            return None;
+        }
+        let action = match role.personality.result_gesture {
+            ResultGesture::Bright => Action::Pat,
+            ResultGesture::Calm => Action::Ponder,
+        };
+        let clip = library.clip(action);
+        (age < clip.duration).then(|| (action, clip.sample(age)))
     }
     pub fn coding(&self) -> bool {
         self.pending && self.coding
@@ -867,9 +1044,11 @@ impl Chat {
         self.quick.as_ref().is_some_and(|q| q.open)
     }
     pub fn open_quick(&mut self, owner: HWND, name: &str) -> Result<()> {
+        self.results.expire(Instant::now());
         if self.quick.is_none() {
             self.quick = Some(crate::speech::Speech::new(owner)?);
         }
+        self.refresh_results();
         let q = self.quick.as_mut().unwrap();
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
@@ -890,6 +1069,14 @@ impl Chat {
         let Some(q) = self.quick.as_mut().filter(|q| q.open) else {
             return;
         };
+        if let Some(text) = self.results.selected() {
+            let nav = self.results.nav(false);
+            q.plain(
+                &format!("结果 {}/{}", nav.position.unwrap(), nav.total),
+                text,
+            );
+            return;
+        }
         let scope = if self.simulation {
             "离线演示"
         } else if self.project.is_empty() {
@@ -918,9 +1105,11 @@ impl Chat {
         } else {
             std::borrow::Cow::Borrowed(self.stream.visible())
         };
-        let body = if !self.notice.is_empty() {
-            self.notice.as_str()
-        } else if waiting {
+        if !self.notice.is_empty() && !streaming {
+            q.plain(&title, &self.notice);
+            return;
+        }
+        let body = if waiting {
             "让我想一想…"
         } else if self.stream.visible().is_empty() {
             if self.simulation {
@@ -934,6 +1123,36 @@ impl Chat {
         q.display(&title, body);
     }
     pub fn route(&mut self, msg: &MSG) -> bool {
+        if msg.message == WM_KEYDOWN
+            && msg.lParam & (1 << 30) == 0
+            && unsafe {
+                GetKeyState(VK_CONTROL as i32) < 0
+                    && GetKeyState(VK_MENU as i32) >= 0
+                    && GetKeyState(VK_SHIFT as i32) >= 0
+                    && GetPropW(msg.hwnd, w!("Pet.Composition")).is_null()
+            }
+        {
+            let within = |owner| msg.hwnd == owner || unsafe { IsChild(owner, msg.hwnd) != 0 };
+            if within(self.hwnd)
+                || self
+                    .quick
+                    .as_ref()
+                    .is_some_and(|q| q.open && (within(q.bar) || within(q.bubble)))
+            {
+                let action = match msg.wParam as u16 {
+                    VK_R => Some(results::TOGGLE),
+                    VK_PRIOR => Some(results::OLDER),
+                    VK_NEXT => Some(results::NEWER),
+                    _ => None,
+                };
+                if let Some(id) = action
+                    && self.results.nav(self.stream_busy()).enabled(id)
+                {
+                    self.result_action(id);
+                    return true;
+                }
+            }
+        }
         use crate::speech::{CLOSE, MORE, SUBMIT};
         let Some(q) = self.quick.as_mut().filter(|q| q.open) else {
             return false;
@@ -966,6 +1185,7 @@ impl Chat {
             return false;
         };
         match action {
+            a if results::ACTIONS.contains(&a) => self.result_action(a),
             a if a == crate::speech::INPUT_CHANGE => q.align_editor(),
             CLOSE | MORE => {
                 if !self.pending {
@@ -993,33 +1213,8 @@ impl Chat {
         }
         true
     }
-    pub(crate) fn defer_tool_result(&mut self, status: String) {
-        if self.delayed.len() >= 8 {
-            self.delayed.pop_front();
-        }
-        self.delayed.push_back(status);
-    }
-    fn present_tool_results(&mut self) {
-        if self.pending || self.stream.active() || self.delayed.is_empty() {
-            return;
-        }
-        // Keep local output outside the conversation and recall sources.
-        let summary = self.delayed.drain(..).collect::<Vec<_>>().join("\n\n");
-        let base = if self.notice.is_empty() {
-            self.stream.visible()
-        } else {
-            &self.notice
-        };
-        self.notice = if base.is_empty() {
-            summary.clone()
-        } else {
-            format!("{base}\n\n---\n\n{summary}")
-        };
-        put(self.status, &summary);
-        let panel = format!("{}\r\n{}", self.history, summary.replace('\n', "\r\n"));
-        put(self.output, &panel);
-    }
     pub fn poll(&mut self, name: &str, memory: Option<&Memory>) -> bool {
+        let was_busy = self.stream_busy();
         let mut done = false;
         if let Some(status) = self.browser.poll() {
             self.defer_tool_result(status);
@@ -1055,7 +1250,9 @@ impl Chat {
                 SendMessageW(self.output, EM_LINESCROLL, 0, 32767);
             }
         }
-        self.present_tool_results();
+        if self.results.expire(Instant::now()) || was_busy != self.stream_busy() {
+            self.refresh_results();
+        }
         if self.quick_open() {
             self.paint_reply(name);
         }
@@ -1128,9 +1325,10 @@ impl Chat {
                     }
                     .to_owned(),
                 };
-                let delayed = std::mem::take(&mut self.delayed);
+                let results = std::mem::take(&mut self.results);
                 self.reset(false);
-                self.delayed = delayed;
+                self.results = results;
+                self.refresh_results();
                 self.retry = true;
                 self.notice = format!("{message} 输入已保留，可以重新发送。");
                 put(
@@ -1174,6 +1372,10 @@ impl Chat {
                 for h in [
                     self.input,
                     self.output,
+                    self.result_pane,
+                    self.result_label,
+                    GetDlgItem(self.hwnd, results::TOGGLE as i32),
+                    GetDlgItem(self.hwnd, results::NEWER as i32),
                     self.attach,
                     self.status,
                     GetDlgItem(self.hwnd, SEND as i32),
@@ -1294,20 +1496,98 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn project_switch_discards_literal_views_and_cached_text() -> Result<()> {
+        let mut panel = Panel::new()?;
+        let role = crate::roles::Pack::character("whale")?;
+        let mut memory = Memory::open(std::path::Path::new(":memory:"), "whale")?;
+        let mut chat = Chat::new()?;
+        let mut bubble = crate::speech::Speech::new(panel.hwnd)?;
+        bubble.open = true;
+        let rich = bubble.rich;
+        chat.quick = Some(bubble);
+        chat.local_notice("**private**\n/tools 只读".into());
+        chat.poll("小鲸", None);
+        assert!(read(rich).contains("**private**"));
+        chat.defer_tool_result("只在前一个项目中".into());
+        chat.poll("小鲸", None);
+        assert_eq!(chat.results.nav(false).unread, 1);
+        assert!(!read(rich).contains("前一个项目"));
+        put(chat.scope, "项目二");
+        chat.action(USE, &role, &mut memory, &mut panel, true)?;
+        assert_eq!(memory.scope, "whale/项目二");
+        assert!(read(rich).is_empty() && read(chat.result_pane).is_empty());
+        assert!(chat.results.selected().is_none() && chat.results.nav(false).total == 0);
+        chat.poll("小鲸", None);
+        assert!(!read(rich).contains("private"));
+        assert!(chat.feedback.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_stream_retains_unread_results_but_never_adds_them_to_the_draft() -> Result<()> {
+        let parent = Panel::new()?;
+        let mut chat = Chat::new()?;
+        let mut bubble = crate::speech::Speech::new(parent.hwnd)?;
+        bubble.open = true;
+        let input = bubble.input;
+        let rich = bubble.rich;
+        chat.quick = Some(bubble);
+        put(input, "继续上次的讨论");
+        chat.pending = true;
+        chat.local_notice("**私密草案**".into());
+        chat.result_action(results::TOGGLE);
+        assert!(chat.results.selected().is_none());
+        chat.event(Update::Error("合成测试".into()), "小鲸", None);
+        chat.poll("小鲸", None);
+        assert!(read(rich).contains("合成测试") && !read(rich).contains("私密"));
+        chat.result_action(results::TOGGLE);
+        chat.poll("小鲸", None);
+        assert!(read(rich).contains("**私密草案**"));
+        assert_eq!(read(input), "继续上次的讨论");
+        assert!(chat.history.is_empty() && chat.sources.is_empty() && chat.last_answer.is_empty());
+        assert!(
+            chat.results
+                .expire(Instant::now() + std::time::Duration::from_secs(601))
+        );
+        chat.refresh_results();
+        assert!(read(rich).is_empty() && read(chat.result_pane).is_empty());
+        chat.poll("小鲸", None);
+        assert!(read(rich).contains("合成测试"));
+        Ok(())
+    }
+
+    #[test]
+    fn same_text_can_switch_between_markdown_and_literal() -> Result<()> {
+        let panel = Panel::new()?;
+        let mut bubble = crate::speech::Speech::new(panel.hwnd)?;
+        bubble.open = true;
+        let sample = "**测试** [文字](https://example.invalid/)";
+        bubble.display("聊天", sample);
+        assert!(!read(bubble.rich).contains("**"));
+        bubble.plain("来信", sample);
+        assert_eq!(read(bubble.rich), sample);
+        bubble.display("聊天", sample);
+        assert!(!read(bubble.rich).contains("**"));
+        Ok(())
+    }
+
+    #[test]
     fn tool_completion_does_not_replace_or_enter_stream() -> Result<()> {
         let _parent = Panel::new()?;
         let mut chat = Chat::new()?;
         chat.pending = true;
         chat.defer_tool_result("策略已安装".into());
-        chat.present_tool_results();
+        chat.poll("小鲸", None);
         assert!(chat.notice.is_empty());
         chat.event(Update::Answer("桌宠的回复".into()), "小鲸", None);
         while chat.stream.tick() {}
-        chat.present_tool_results();
-        assert!(chat.notice.contains("桌宠的回复") && chat.notice.contains("策略已安装"));
-        assert!(!chat.history.contains("策略已安装") && chat.delayed.is_empty());
+        chat.poll("小鲸", None);
+        assert!(chat.notice.is_empty() && chat.stream.visible() == "桌宠的回复");
+        assert!(!chat.history.contains("策略已安装") && chat.results.nav(false).unread == 1);
+        chat.result_action(results::TOGGLE);
+        assert!(read(chat.result_pane).contains("策略已安装"));
         chat.invalidate();
-        assert!(!chat.notice.contains("策略已安装"));
+        assert!(read(chat.result_pane).is_empty() && chat.results.nav(false).total == 0);
         Ok(())
     }
     #[test]

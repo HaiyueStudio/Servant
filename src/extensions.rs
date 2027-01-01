@@ -82,6 +82,9 @@ fn action(name: &str) -> Option<Action> {
 pub struct Display {
     pub active: bool,
     pub writing: bool,
+    // Assigned by the host, never by the extension wire format.
+    #[serde(skip)]
+    pub background: bool,
     pub target: Option<(usize, Motion)>,
     pub note: Option<(String, String)>,
     animation: Option<String>,
@@ -159,7 +162,9 @@ impl Client {
                             check = Instant::now();
                         }
                         req["scope"] = json!(actor);
-                        let d = Display::decode(process.call(req)?)?;
+                        let background = req["op"] == "poll";
+                        let mut d = Display::decode(process.call(req)?)?;
+                        d.background = background;
                         delay = Duration::from_millis(if d.active || d.writing { 26 } else { 300 });
                         if send.send(Ok(d)).is_err() {
                             break;
@@ -267,6 +272,9 @@ impl Hub {
         }
         self.send(id, scope, text.trim())?;
         Ok(true)
+    }
+    pub fn source(&self) -> Option<&str> {
+        self.client.as_ref().map(|client| client.id.as_str())
     }
     pub fn tick(&mut self, scope: Option<&str>) -> Option<String> {
         let c = self.client.as_mut()?;
@@ -424,6 +432,7 @@ mod tests {
             json!({"animation":"exec"}),
             json!({"target":[1,{"kind":"run","x":1.1,"y":0.0,"left":false}]}),
             json!({"command":"cmd"}),
+            json!({"background":false}),
         ] {
             assert!(Display::decode(v).is_err())
         }

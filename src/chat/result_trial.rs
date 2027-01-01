@@ -1,0 +1,216 @@
+//! Native regression driven only by the packaged, synthetic test fixture.
+//! It never submits a model request or reads another window.
+use super::*;
+use crate::{daily::Action, roles::ResultGesture};
+use anyhow::Context;
+use std::{io::Write, time::Duration};
+
+pub(crate) struct Trial {
+    step: u8,
+    next: Instant,
+    during_reply: bool,
+    frames: usize,
+    started: Instant,
+}
+
+fn press(parent: HWND, id: usize) -> Result<()> {
+    unsafe {
+        let button = GetDlgItem(parent, id as i32);
+        ensure!(
+            !button.is_null() && IsWindowEnabled(button) != 0 && IsWindowVisible(button) != 0,
+            "result control {id} unavailable"
+        );
+        SendMessageW(button, BM_CLICK, 0, 0);
+    }
+    Ok(())
+}
+fn marker(label: &str, hwnd: HWND) -> Result<()> {
+    writeln!(std::io::stdout(), "RESULT_VIEW {label} {}", hwnd as usize)?;
+    std::io::stdout().flush()?;
+    Ok(())
+}
+
+impl Trial {
+    pub fn new() -> Result<Self> {
+        let root = std::env::current_exe()?.parent().unwrap().to_owned();
+        ensure!(
+            std::env::var_os("LOCALAPPDATA").as_deref() == Some(root.as_os_str())
+                && root
+                    .file_name()
+                    .is_some_and(|s| s.to_string_lossy().starts_with("servant-results-"))
+                && root.join("fixture-only").is_file(),
+            "requires disposable result fixture"
+        );
+        let now = Instant::now();
+        Ok(Self {
+            step: 0,
+            next: now,
+            during_reply: false,
+            frames: 0,
+            started: now,
+        })
+    }
+    pub fn frame(&mut self, action: Option<Action>, character: &Character) {
+        let expected = match character.personality.result_gesture {
+            ResultGesture::Bright => Action::Pat,
+            ResultGesture::Calm => Action::Ponder,
+        };
+        if self.step == 2 && action == Some(expected) {
+            self.frames += 1;
+        }
+    }
+    pub fn tick(&mut self, chat: &mut Chat, memory: &Memory, role: &Character) -> Result<bool> {
+        ensure!(
+            self.started.elapsed() < Duration::from_secs(16),
+            "result trial stalled at {}",
+            self.step
+        );
+        if Instant::now() < self.next {
+            return Ok(false);
+        }
+        let q = chat.quick.as_ref().context("no test bubble")?;
+        let body = read(q.rich);
+        let nav = chat.results.nav(chat.stream_busy());
+        ensure!(
+            !chat.history.contains("TRAY_")
+                && !chat.last_answer.contains("TRAY_")
+                && !chat.user.contains("TRAY_")
+                && !read(chat.output).contains("TRAY_")
+        );
+        let mut delay = 250;
+        match self.step {
+            0 => {
+                if !chat.pending {
+                    return Ok(false);
+                }
+                ensure!(chat.simulation && memory.scope == format!("{}/fixture", role.id));
+                ensure!(
+                    chat.tools
+                        .route("/tools 监听项目 result-fixture", &memory.scope)?
+                );
+                delay = 15;
+            }
+            1 => {
+                ensure!(nav.position.is_none() && !body.contains("TRAY_"));
+                self.during_reply |= nav.locked && nav.unread == 2;
+                if nav.locked || nav.total < 2 {
+                    return Ok(false);
+                }
+                ensure!(
+                    self.during_reply
+                        && nav.unread == 2
+                        && body.contains("继续吧")
+                        && !body.contains("**")
+                );
+                put(q.input, "仅保留草稿");
+                press(q.bubble, results::TOGGLE)?;
+            }
+            2 => {
+                ensure!(
+                    nav.position == Some(2)
+                        && nav.unread == 1
+                        && body.contains("**TRAY_LITERAL**")
+                        && body.contains(r"{\object data}")
+                        && body.contains("/tools 文档 TRAY_DO_NOT_RUN")
+                        && body.contains("https://example.invalid/")
+                        && !body.contains("午后"),
+                    "literal result did not render"
+                );
+                if self.frames < 3 {
+                    return Ok(false);
+                }
+                marker("bubble", q.bubble)?;
+                delay = 650;
+            }
+            3 => press(q.bubble, results::OLDER)?,
+            4 => {
+                ensure!(nav.position == Some(1) && nav.unread == 0 && body.contains("开始监听"));
+                press(q.bubble, results::NEWER)?;
+            }
+            5 => {
+                ensure!(body.contains("**TRAY_LITERAL**"));
+                press(q.bubble, results::TOGGLE)?;
+            }
+            6 => {
+                ensure!(
+                    nav.position.is_none()
+                        && body.contains("继续吧")
+                        && !body.contains("**")
+                        && read(q.input) == "仅保留草稿"
+                );
+                press(q.bar, crate::speech::MORE)?;
+            }
+            7 => {
+                ensure!(!q.open && read(chat.input) == "仅保留草稿");
+                press(chat.hwnd, results::TOGGLE)?;
+            }
+            8 => {
+                ensure!(
+                    nav.position == Some(2) && read(chat.result_pane).contains("**TRAY_LITERAL**")
+                );
+                marker("panel", chat.hwnd)?;
+                delay = 650;
+            }
+            9 => press(chat.hwnd, results::CLEAR)?,
+            10 => {
+                ensure!(
+                    nav.total == 0
+                        && read(chat.result_pane).is_empty()
+                        && read(q.rich).is_empty()
+                        && read(chat.output).contains("继续吧")
+                        && read(chat.input) == "仅保留草稿"
+                );
+                ensure!(
+                    chat.tools
+                        .route("/tools 整理空格 TRAY_REAL    头尾  空格", &memory.scope)?
+                );
+                delay = 40;
+            }
+            11 => {
+                if nav.total == 0 {
+                    return Ok(false);
+                }
+                ensure!(
+                    nav.position == Some(1)
+                        && read(chat.result_pane).contains("TRAY_REAL 头尾 空格")
+                        && read(chat.input) == "仅保留草稿"
+                        && chat.turns == 1,
+                    "foreground result"
+                );
+                let notes: i64 = memory
+                    .db
+                    .query_row("SELECT count(*) FROM note", [], |r| r.get(0))?;
+                ensure!(notes == 0 && chat.sources.is_empty());
+                let next = crate::roles::Pack::character(if role.id == "whale" {
+                    "maple"
+                } else {
+                    "whale"
+                })?;
+                let pack = crate::roles::Pack::reserve(next)?;
+                chat.switch(&pack.character, &pack.atlas);
+                ensure!(
+                    chat.results.nav(false).total == 0
+                        && chat.tools.source().is_none()
+                        && read(chat.result_pane).is_empty()
+                        && chat.history.is_empty()
+                        && read(chat.input).is_empty()
+                        && chat.feedback.is_none()
+                        && read(chat.quick.as_ref().unwrap().rich).is_empty(),
+                    "role teardown"
+                );
+                writeln!(
+                    std::io::stdout(),
+                    "PASS native results actor={} frames={} gesture={:?} literal, stream, navigation, clear, draft, text app, no notes and role teardown",
+                    role.id,
+                    self.frames,
+                    role.personality.result_gesture
+                )?;
+                return Ok(true);
+            }
+            _ => unreachable!(),
+        }
+        self.next = Instant::now() + Duration::from_millis(delay);
+        self.step += 1;
+        Ok(false)
+    }
+}

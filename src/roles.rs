@@ -16,10 +16,20 @@ pub struct Character {
 }
 #[derive(Deserialize)]
 pub struct Personality {
+    #[serde(default)]
+    pub result_gesture: ResultGesture,
     pub motion: f32,
     pub proactive_seconds: u64,
     pub greet_on_launch: bool,
     pub repeat_wave_for_frequent_taps: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResultGesture {
+    Bright,
+    #[default]
+    Calm,
 }
 
 pub struct Pack {
@@ -47,6 +57,7 @@ pub fn profile(id: &str, name: &str) -> Result<Character> {
         atlas: String::new(),
         actions: Default::default(),
         personality: Personality {
+            result_gesture: Default::default(),
             motion: 0.85,
             proactive_seconds: 1200,
             greet_on_launch: true,
