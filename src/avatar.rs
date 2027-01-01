@@ -268,6 +268,7 @@ impl Bundle {
         };
         for (kind, name) in SEMANTICS {
             let (clip, sheet, legacy) = if let Some(t) = m.clips.get(name) {
+                lib.declared.push(name);
                 let sheet = pages.get(&t.page).copied().unwrap_or(usize::MAX);
                 let c = load(name)?;
                 let img = lib.sheets.get(sheet).unwrap_or(&pack.atlas);

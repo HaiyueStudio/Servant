@@ -51,6 +51,13 @@ mod work;
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("--appearance")=>{
+            if let Err(e)=appearance::store::command(){
+                eprintln!("形象管理失败 · {e:#}");
+                std::process::exit(1)
+            }
+            return;
+        }
         Some("--extension-test") => {
             if let Err(e) = extensions::probe() {
                 eprintln!("{e:#}");

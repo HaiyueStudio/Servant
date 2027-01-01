@@ -1,4 +1,5 @@
 //! Host-owned SQLite snapshots. Only this worker touches the avatar registry.
+use crate::appearance::store;
 use crate::{
     avatar::{self, Bundle},
     daily::Library,
@@ -23,6 +24,8 @@ pub enum Op {
     Rollback(String),
     New(String),
     Refresh,
+    ToggleProvider(String, bool),
+    RollbackProvider(String),
 }
 impl Op {
     pub fn changes_scope(&self) -> bool {
@@ -31,6 +34,8 @@ impl Op {
 }
 pub struct Menu {
     pub appearance: Option<String>,
+    pub parents: std::collections::BTreeMap<String, String>,
+    pub providers: Vec<(String, String, bool, bool)>,
     pub profiles: Vec<(String, String)>,
     pub installed: Vec<(String, String, bool, bool)>,
     pub available: Vec<String>,
@@ -47,14 +52,14 @@ pub struct Catalog {
     root: PathBuf,
     preview: Option<Bundle>,
 }
-fn put(db: &Connection, b: &Bundle) -> Result<()> {
+pub(crate) fn put(db: &Connection, b: &Bundle) -> Result<()> {
     db.execute(
         "INSERT INTO skin(id,name,version,digest,data,slot) VALUES(?,?,?,?,?,0)",
         params![b.id, b.name, b.version, b.digest(), b.data],
     )?;
     Ok(())
 }
-fn get(db: &Connection, id: &str, slot: u8) -> Result<Bundle> {
+pub(crate) fn get(db: &Connection, id: &str, slot: u8) -> Result<Bundle> {
     let (b,d)=db.query_row("SELECT name,version,data,digest FROM skin WHERE id=? AND slot=? AND length(data)<=67108864",
     (id,slot),|r|Ok((Bundle{id:id.into(),name:r.get(0)?,version:r.get(1)?,data:r.get(2)?},r.get::<_,String>(3)?)))?;
     ensure!(b.digest() == d, "形象缓存受损");
@@ -78,21 +83,29 @@ fn create_profile(tx: &Connection, id: &str) -> Result<String> {
     tx.execute("INSERT INTO actor VALUES(?,?,?)", (&actor, name, id))?;
     Ok(actor)
 }
-impl Catalog {
-    pub fn new(mut db: Connection, root: PathBuf, initial: &str) -> Result<Self> {
-        db.busy_timeout(std::time::Duration::from_millis(150))?;
-        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;
+pub(crate) fn setup(db: &Connection) -> Result<()> {
+    db.busy_timeout(std::time::Duration::from_millis(150))?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;
           CREATE TABLE IF NOT EXISTS skin(id TEXT,name TEXT,version TEXT,digest TEXT,data BLOB,slot INTEGER,PRIMARY KEY(id,slot));
           CREATE TABLE IF NOT EXISTS actor(id TEXT PRIMARY KEY,name TEXT NOT NULL,skin TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS disabled(id TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS active(singleton INTEGER PRIMARY KEY CHECK(singleton=1),profile TEXT NOT NULL);")?;
+    store::setup(db)
+}
+impl Catalog {
+    pub fn new(mut db: Connection, root: PathBuf, initial: &str) -> Result<Self> {
+        setup(&db)?;
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM active)", [], |r| {
             r.get::<_, bool>(0)
         })? {
             let tx = db.transaction()?;
             for (id, name) in [("whale", "小鲸"), ("maple", "小枫")] {
                 let skin = format!("haiyue.{id}");
-                if crate::wardrobe::regular(&root, true).is_ok()
+                if !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM skin WHERE id=? AND slot=0)",
+                    [&skin],
+                    |r| r.get::<_, bool>(0),
+                )? && crate::wardrobe::regular(&root, true).is_ok()
                     && let Ok(b) = Bundle::read_at(&root.join(&skin))
                     && b.decode(roles::profile(id, name)?).is_ok()
                 {
@@ -116,14 +129,13 @@ impl Catalog {
         let tx = self.db.transaction()?;
         let mut pending = None;
         let active: String = tx.query_row("SELECT profile FROM active", [], |r| r.get(0))?;
-        let persist = matches!(
-            op,
-            Op::Adopt | Op::Install | Op::Wear(_) | Op::Rollback(_) | Op::New(_)
-        );
+        let persist = matches!(op, Op::Adopt | Op::Install | Op::Wear(_) | Op::New(_));
         let mut actor = active.clone();
         match &op {
             Op::Open | Op::Cancel | Op::Refresh => {}
             Op::Switch(id) => actor = id.clone(),
+            Op::ToggleProvider(id, on) => store::toggle(&tx, id, *on)?,
+            Op::RollbackProvider(id) => store::rollback(&tx, id)?,
             Op::New(id) => {
                 actor = create_profile(&tx, id)?;
             }
@@ -141,11 +153,16 @@ impl Catalog {
                 tx.execute("UPDATE actor SET skin=? WHERE id=?", (id, &actor))?;
             }
             Op::Preview(id) => {
+                ensure!(!store::managed(&tx, id)?, "请使用素材包管理命令升级");
                 ensure!(avatar::sources(&self.root).contains(id), "形象源已失效");
                 pending = Some(Bundle::read_at(&self.root.join(id))?);
             }
             Op::Install | Op::Adopt => {
                 let b = self.preview.as_ref().context("请先预览")?;
+                ensure!(
+                    !store::managed(&tx, &b.id)?,
+                    "素材包已由形象插件接管，请刷新"
+                );
                 let current: Option<String> = tx
                     .query_row(
                         "SELECT digest FROM skin WHERE id=? AND slot=0",
@@ -181,10 +198,8 @@ impl Catalog {
                 );
             }
             Op::Rollback(id) => {
-                get(&tx, id, 1)?;
-                tx.execute("DELETE FROM skin WHERE id=? AND slot=0", [id])?;
-                tx.execute("UPDATE skin SET slot=0 WHERE id=? AND slot=1", [id])?;
-                tx.execute("UPDATE actor SET skin=? WHERE id=?", (id, &actor))?;
+                // Replacing a package must not change the current actor's outfit.
+                store::rollback_asset(&tx, id)?;
             }
         }
         let (name, mut skin): (String, String) =
@@ -192,14 +207,17 @@ impl Catalog {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
         let character = || roles::profile(&actor, &name);
-        let decode = |b: &Bundle| -> Result<_> {
+        let decode = |b: &Bundle, slot: u8| -> Result<_> {
             let (pack, mut library) = b.decode(character()?)?;
-            let provider = crate::appearance::apply(&self.root, &b.id, &b.version, &mut library);
+            let provider = match store::resolve(&tx, b, slot, &mut library)? {
+                Some(description) => Some(description),
+                None => crate::appearance::apply(&self.root, &b.id, &b.version, &mut library),
+            };
             Ok((pack, library, provider))
         };
         let (pack, library, appearance) = if let Some(b) = &pending {
             skin = b.id.clone();
-            decode(b)?
+            decode(b, 0)?
         } else {
             let disabled: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM disabled WHERE id=?)",
@@ -208,7 +226,10 @@ impl Catalog {
             )?;
             let load = |slot| {
                 ensure!(!disabled, "形象已停用");
-                decode(&get(&tx, &skin, slot)?)
+                if slot == 1 && store::managed(&tx, &skin)? {
+                    ensure!(store::safe_fallback(&tx, &skin)?, "不能绕过形象插件绑定");
+                }
+                decode(&get(&tx, &skin, slot)?, slot)
             };
             match load(0) {
                 Ok(v) => v,
@@ -233,11 +254,22 @@ impl Catalog {
             .prepare("SELECT id,name FROM actor ORDER BY rowid")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let mut available = vec![];
+        for source in avatar::sources(&self.root) {
+            if !store::managed(&tx, &source)? {
+                available.push(source);
+            }
+        }
         let menu = Menu {
+            providers: store::providers(&tx)?,
+            parents: tx
+                .prepare("SELECT asset,provider FROM appearance_binding WHERE slot=0")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?,
             appearance,
             installed,
             profiles,
-            available: avatar::sources(&self.root),
+            available,
             skin,
             preview: pending
                 .as_ref()
@@ -279,8 +311,32 @@ impl Menu {
             out.push(("取消预览".into(), Op::Cancel, false));
             return out;
         }
+        for (id, version, on, prior) in &self.providers {
+            out.push((
+                format!(
+                    "{}形象插件 · {id} {version}",
+                    if *on { "停用" } else { "启用" }
+                ),
+                Op::ToggleProvider(id.clone(), !*on),
+                false,
+            ));
+            if *prior {
+                out.push((
+                    format!("回退形象插件 · {id}"),
+                    Op::RollbackProvider(id.clone()),
+                    false,
+                ));
+            }
+        }
         for (id, label, prior, disabled) in &self.installed {
-            if *disabled {
+            if let Some(key) = self.parents.get(id)
+                && !self
+                    .providers
+                    .iter()
+                    .any(|(pid, _, on, _)| pid == key && *on)
+            {
+                out.push((format!("等待 {key} · {label} · 刷新"), Op::Refresh, false));
+            } else if *disabled {
                 out.push((format!("启用 · {label}"), Op::Enable(id.clone()), false));
             } else {
                 out.push((

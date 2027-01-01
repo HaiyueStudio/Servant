@@ -101,6 +101,8 @@ pub const SEMANTICS: [(Action, &str); 19] = [
 
 #[derive(Default)]
 pub struct Library {
+    /// Clips authored by the asset, excluding synthesized fallback poses.
+    pub(crate) declared: Vec<&'static str>,
     pub(crate) sheets: Vec<Atlas>,
     pub(crate) actions: Vec<(Action, usize, bool)>,
     pub(crate) head: [f32; 2],

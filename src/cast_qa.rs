@@ -217,9 +217,79 @@ impl Probe {
                 ensure!(skin == S && id.starts_with("pet-") && n == 1 && m.installed.len() == 3);
                 return Ok(Step::Done);
             }
-            ("appearance", 0 | 1 | 2) => {
+            ("managed", 0) => {
+                ensure!(
+                    id == "whale"
+                        && skin == W
+                        && n == 0
+                        && m.appearance.as_deref() == Some("servant.hya 1.1.0")
+                );
+                db.save("事实", token, None)?;
+                db.feedback("路线", Some("左侧"), &[])?;
+                Op::Wear(M.into())
+            }
+            ("managed", 1) => {
+                ensure!(id == "whale" && skin == M && n == 1 && db.lookup("路线")?.is_some());
+                Op::Switch("maple".into())
+            }
+            ("managed", 2) => {
+                ensure!(id == "maple" && skin == M && n == 0 && db.lookup("路线")?.is_none());
+                db.save("事实", token, None)?;
+                Op::ToggleProvider("servant.hya".into(), false)
+            }
+            ("managed", 3) => {
+                ensure!(
+                    id == "maple"
+                        && skin.is_empty()
+                        && m.appearance.is_none()
+                        && n == 1
+                        && installed(M)
+                        && installed(W)
+                );
+                ensure!(
+                    !m.items()
+                        .iter()
+                        .any(|(_, op, _)| matches!(op, Op::Wear(_) | Op::New(_)))
+                );
+                Op::Switch("whale".into())
+            }
+            ("managed", 4) => {
+                ensure!(id == "whale" && skin.is_empty() && n == 1);
+                Op::ToggleProvider("servant.hya".into(), true)
+            }
+            ("managed", 5) => {
+                ensure!(id == "whale" && skin == M && m.appearance.is_some());
+                Op::Wear(W.into())
+            }
+            ("managed", 6) => {
+                ensure!(id == "whale" && skin == W && n == 1);
+                Op::Disable(W.into())
+            }
+            ("managed", 7) => {
+                ensure!(skin.is_empty() && id == "whale" && n == 1);
+                Op::Switch("maple".into())
+            }
+            ("managed", 8) => {
+                ensure!(id == "maple" && skin == M && n == 1 && db.lookup("路线")?.is_none());
+                Op::Enable(W.into())
+            }
+            ("managed", 9) => Op::Switch("whale".into()),
+            ("managed", 10) => {
+                ensure!(id == "whale" && skin == W && n == 1 && db.lookup("路线")?.is_some());
+                Op::Remove(M.into())
+            }
+            ("managed", 11) => {
+                ensure!(!installed(M) && installed(W) && skin == W && n == 1);
+                Op::Switch("maple".into())
+            }
+            ("managed", 12) => {
+                ensure!(skin.is_empty() && id == "maple" && n == 1 && db.lookup("路线")?.is_none());
+                println!("PASS managed parent, child lifecycle and actor isolation");
+                return Ok(Step::Done);
+            }
+            ("appearance", 0..=2) => {
                 let expected = if i == 1 { M } else { W };
-                ensure!(skin == expected && m.appearance.as_deref() == Some("servant.hya 1.0.0"));
+                ensure!(skin == expected && m.appearance.as_deref() == Some("servant.hya 1.1.0"));
                 ensure!(id == if i == 1 { "maple" } else { "whale" });
                 println!(
                     "P08 appearance {id} {skin} {}",

@@ -1193,7 +1193,7 @@ pub fn run(smoke: bool) -> Result<()> {
                                 wasm_busy = false;
                             }
                         }
-                        id @ (600..=631 | 700..=899) => {
+                        id @ (600..=631 | 700..=999) => {
                             let op = if id < 700 {
                                 let Some((id, _)) = avatars.profiles.get((id - 600) as usize)
                                 else {

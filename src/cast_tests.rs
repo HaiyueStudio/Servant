@@ -112,6 +112,27 @@ fn reject_polluted_or_misbound_resource_without_side_effects() -> Result<()> {
     Ok(())
 }
 #[test]
+fn rollback_does_not_change_an_unrelated_outfit() -> Result<()> {
+    let (dir, mut spec) = fixture()?;
+    let mut catalog = Catalog::new(Connection::open_in_memory()?, dir.clone(), "whale")?;
+    catalog.change(Op::Preview(ID.into()))?;
+    catalog.change(Op::Install)?;
+    spec["version"] = "1.0.1".into();
+    fs::write(dir.join(ID).join("avatar.json"), serde_json::to_vec(&spec)?)?;
+    catalog.change(Op::Preview(ID.into()))?;
+    catalog.change(Op::Install)?;
+    let before = catalog.change(Op::Switch("maple".into()))?;
+    let after = catalog.change(Op::Rollback(ID.into()))?;
+    assert_eq!(before.menu.skin, after.menu.skin);
+    assert_eq!(after.pack.character.id, "maple");
+    assert!(after.menu.installed[0].1.contains("1.0.0"));
+    let current = catalog.change(Op::Switch("whale".into()))?;
+    assert_eq!(current.menu.skin, ID);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires SERVANT_AVATAR_SOURCE"]
 fn validate_all_actions_and_bindings() -> Result<()> {
     for role in ["whale", "maple", "swordsman"] {
