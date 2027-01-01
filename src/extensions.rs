@@ -300,12 +300,62 @@ impl Hub {
         }
     }
 }
+/// Inspect the actual command queue and idle polling path in an isolated test
+/// profile. Do not print the body or interpolate it into a subsequent command.
+fn reaction_probe(id: &str, command: &str, expected: &str) -> Result<()> {
+    use std::io::Write;
+    let expected_action = action(expected).context("未知扩展动作")?;
+    let scope = "whale/fixture";
+    let mut hub = Hub::default();
+    hub.send(id, scope, command)?;
+    let start = Instant::now();
+    let mut ready = false;
+    loop {
+        if let Some(body) = hub.tick(Some(scope)) {
+            ensure!(hub.client.is_some(), "测试扩展提前断开");
+            if !ready {
+                ensure!(hub.reaction.take().is_none(), "命令阶段出现意外动作");
+                println!("READY {id}");
+                std::io::stdout().flush()?;
+                ready = true;
+            } else if let Some((actual, _)) = hub.reaction.take() {
+                ensure!(actual == expected_action, "扩展动作不匹配");
+                // A switched profile cannot receive this or any subsequent reply.
+                ensure!(
+                    hub.tick(Some("maple/fixture")).is_none()
+                        && hub.client.is_none()
+                        && hub.reaction.is_none()
+                );
+                println!(
+                    "PASS {id} reaction={expected} bytes={} digest={:x} switched=true",
+                    body.len(),
+                    Sha256::digest(body.as_bytes())
+                );
+                return Ok(());
+            }
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(15),
+            "等待扩展通知超时"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
 pub fn probe() -> Result<()> {
     let id = std::env::args().nth(2).context("extension ID")?;
-    let reg = Registration::load(&id)?;
-    let mut proc = reg.launch(Arc::default())?;
+    ensure!(valid_id(&id), "扩展名称无效");
     let text = std::env::args().nth(3);
     let expected = std::env::args().nth(4);
+    if expected.as_deref() == Some("--until-reaction") {
+        return reaction_probe(
+            &id,
+            text.as_deref().context("需要命令")?,
+            &std::env::args().nth(5).context("需要动作")?,
+        );
+    }
+    let reg = Registration::load(&id)?;
+    let mut proc = reg.launch(Arc::default())?;
     let await_idle = expected.as_deref() == Some("--until-idle");
     let mut active_frames = 0;
     let mut frames = 0;
