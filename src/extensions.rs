@@ -306,10 +306,12 @@ pub fn probe() -> Result<()> {
     let mut proc = reg.launch(Arc::default())?;
     let text = std::env::args().nth(3);
     let expected = std::env::args().nth(4);
+    let await_idle = expected.as_deref() == Some("--until-idle");
+    let mut active_frames = 0;
     let mut frames = 0;
     let mut last_notice = None;
     let mut previous = false;
-    let until = Instant::now() + Duration::from_secs(25);
+    let until = Instant::now() + Duration::from_secs(if await_idle { 42 } else { 25 });
     let mut v = proc.call(
         json!({"scope":"whale/fixture","op":if text.is_some(){"command"}else{"poll"},"text":text}),
     )?;
@@ -318,7 +320,16 @@ pub fn probe() -> Result<()> {
         if d.notice.is_some() {
             last_notice = d.notice;
         }
-        if let Some(name) = &expected {
+        if await_idle {
+            if d.active {
+                active_frames += 1;
+            } else if active_frames > 0 {
+                println!("PASS {id} returned to idle after {active_frames} frames {last_notice:?}");
+                return Ok(());
+            } else {
+                bail!("扩展未进入活动状态 {last_notice:?}")
+            }
+        } else if let Some(name) = &expected {
             if d.active && d.animation.as_ref() == Some(name) {
                 frames += 1;
             } else {
