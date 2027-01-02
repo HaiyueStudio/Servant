@@ -71,6 +71,44 @@ impl Job {
         }
     }
 }
+#[derive(Debug)]
+pub(crate) enum Fault {
+    Rpc(i64, String),
+    Protocol(&'static str),
+    Exited,
+}
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rpc(code, msg) => write!(f, "RPC {code} {msg}"),
+            Self::Protocol(msg) => f.write_str(msg),
+            Self::Exited => f.write_str("插件进程提前退出"),
+        }
+    }
+}
+impl std::error::Error for Fault {}
+fn reply(x: Value, id: &str) -> Result<Value> {
+    ensure!(
+        x["id"] == id && x.get("result").is_some() != x.get("error").is_some(),
+        Fault::Protocol("无效或过期的回复")
+    );
+    if let Some(e) = x.get("error") {
+        let code = e["code"]
+            .as_i64()
+            .ok_or(Fault::Protocol("缺少 RPC 错误码"))?;
+        return Err(Fault::Rpc(
+            code,
+            e["message"]
+                .as_str()
+                .unwrap_or("服务拒绝请求")
+                .chars()
+                .take(320)
+                .collect(),
+        )
+        .into());
+    }
+    Ok(x["result"].clone())
+}
 pub struct Process {
     child: Worker,
     job: Job,
@@ -156,7 +194,10 @@ impl Process {
             active: false,
         };
         let reply=s.request("initialize",json!({"instance":token()?,"protocol":1,"mode":if qa{"replay"}else{"live"},"grants":manifest["permissions"]}),5000)?;
-        ensure!(reply == identity(manifest), "插件身份或服务版本不一致");
+        ensure!(
+            reply == identity(manifest),
+            Fault::Protocol("插件身份或服务版本不一致")
+        );
         s.active = true;
         Ok(s)
     }
@@ -195,19 +236,25 @@ impl Process {
                 bail!("插件响应超时")
             }
             match self.rx.recv_timeout(left.min(Duration::from_millis(30))) {
-                Ok(r) => break r?,
+                Ok(Ok(x)) => break x,
+                Ok(Err(e)) => {
+                    self.active = false;
+                    if match &mut self.child {
+                        Worker::Native(c) => matches!(c.try_wait(), Ok(Some(_))),
+                        Worker::Isolated(c) => c.exited(30),
+                    } {
+                        return Err(Fault::Exited.into());
+                    }
+                    if e.is::<std::io::Error>() {
+                        return Err(e);
+                    }
+                    return Err(Fault::Protocol("来源返回了损坏的协议帧").into());
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => bail!("插件失联"),
             }
         };
-        ensure!(
-            x["id"] == id && x.get("result").is_some() != x.get("error").is_some(),
-            "无效或过期的回复"
-        );
-        if let Some(e) = x.get("error") {
-            bail!("{}", e["message"].as_str().unwrap_or("服务拒绝请求"))
-        }
-        Ok(x["result"].clone())
+        reply(x, &id)
     }
 }
 impl Drop for Process {
@@ -237,6 +284,17 @@ impl Drop for Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numeric_rpc_fault() {
+        for code in [-32001, -32002, -32003] {
+            let e = reply(
+                json!({"id":"ok","error":{"code":code,"message":"same"}}),
+                "ok",
+            )
+            .unwrap_err();
+            assert!(matches!(e.downcast_ref::<Fault>(),Some(Fault::Rpc(c,_)) if *c==code));
+        }
+    }
     #[test]
     fn invalid_frames() {
         for v in [

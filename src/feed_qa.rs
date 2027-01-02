@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::Value;
-use std::{io::Write, process::Command};
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const CODEX: &str = "source.codex";
 const STUDIO: &str = "source.studio";
@@ -449,6 +452,16 @@ fn boundary() -> Result<()> {
     t.event("A", "none", "1", start, "")?;
     let a = h.add(&t.root.join("A"))?;
     wait(&h, "SELECT count(*) FROM scopes WHERE cursor='0'", 1)?;
+    let old_epoch: String =
+        h.db.query_row("SELECT epoch FROM scopes WHERE s=?", [&a], |r| r.get(0))?;
+    h.db.execute("UPDATE packages SET digest='previous-build'", [])?;
+    h.replace_bundled(&t.pkg(CODEX)?)?;
+    wait(
+        &h,
+        "SELECT count(*) FROM scopes WHERE cursor='0' AND NOT stale",
+        1,
+    )?;
+    assert!(scope::grant(&h.db, &a, &old_epoch, CODEX).is_err());
     ensure!(h.add(&t.root.join("A/sub")).is_err());
     let link = t.root.join("A/junction");
     let status = Command::new("powershell.exe")
@@ -596,11 +609,37 @@ fn upgrade_feed() -> Result<()> {
     ensure!(
         count(
             &h.db,
-            "SELECT count(*) FROM facts WHERE manual='保留人工修改'"
+            "SELECT count(*) FROM facts WHERE manual='另一份修改'"
         ) == 1
     );
-    ensure!(count(&h.db, "SELECT count(*) FROM notices WHERE pending") == 0);
+    ensure!(data::take(&mut h.db, true)?.is_none());
+    ensure!(count(&h.db, "SELECT count(*) FROM notices WHERE pending") == 1);
     start(&mut h)?;
+    // Neither network outages nor historical unclassified failures quarantine a build.
+    let live = h.db.query_row(
+        "SELECT s,id,epoch,digest FROM scopes JOIN packages USING(id) WHERE NOT paused",
+        [],
+        |r| {
+            Ok(Job {
+                s: r.get(0)?,
+                id: r.get(1)?,
+                epoch: r.get(2)?,
+                digest: r.get(3)?,
+            })
+        },
+    )?;
+    for _ in 0..3 {
+        live.failed(
+            &mut h.db,
+            &crate::bridge::Fault::Rpc(-32002, "offline".into()).into(),
+        )?;
+        h.maintain()?;
+    }
+    assert_eq!(count(&h.db, "SELECT count(*) FROM feed_files WHERE bad"), 0);
+    assert_eq!(
+        h.db.query_row("SELECT digest FROM packages", [], |r| r.get::<_, String>(0))?,
+        live.digest
+    );
     let digest = Package::inspect(&next)?.digest;
     h.change(&p.id, None, false, false)?;
     let bin = pkg::dir(h.path.parent().unwrap(), &digest)?.join("example-feed.exe");
@@ -619,7 +658,7 @@ fn upgrade_feed() -> Result<()> {
     ensure!(
         count(
             &h.db,
-            "SELECT count(*) FROM facts WHERE manual='保留人工修改'"
+            "SELECT count(*) FROM facts WHERE manual='另一份修改'"
         ) == 1
     );
     wait(&h, "SELECT count(*) FROM scopes WHERE stale=0", 1)?;
@@ -628,5 +667,335 @@ fn upgrade_feed() -> Result<()> {
     println!(
         "PASS source upgrade, manual edit preserved, cursor and facts restored, three startup faults isolated, no stale notification, both packages removed"
     );
+    Ok(())
+}
+
+fn ready_job() -> Result<(Connection, Job)> {
+    let mut db = fixture()?;
+    db.execute(
+        "UPDATE scopes SET root='',identity='',owner=?",
+        [pipe::sid()?],
+    )?;
+    db.execute(
+        "INSERT INTO feed_prior(id,archived,digest) VALUES('p','b','old')",
+        [],
+    )?;
+    for c in &cases()[..2] {
+        data::apply(
+            &mut db,
+            "a",
+            "g",
+            c["request_cursor"].as_str(),
+            c["result"].clone(),
+        )?;
+    }
+    Ok((
+        db,
+        Job {
+            s: "a".into(),
+            id: "p".into(),
+            epoch: "g".into(),
+            digest: "test".into(),
+        },
+    ))
+}
+#[test]
+fn recovery_delivery() -> Result<()> {
+    for (mode, want) in [
+        ("empty", true),
+        ("same", true),
+        ("done", false),
+        ("withdrawn", false),
+        ("revoked", false),
+        ("shown", false),
+        ("local", false),
+    ] {
+        let (mut db, job) = ready_job()?;
+        assert_eq!(
+            data::take(&mut db, mode != "shown")?.is_some(),
+            mode == "shown"
+        );
+        job.failed(
+            &mut db,
+            &crate::bridge::Fault::Rpc(-32002, "offline".into()).into(),
+        )?;
+        assert!(data::take(&mut db, false)?.is_none());
+        let mut v = cases()[2]["result"].clone();
+        match mode {
+            "empty" => v["items"] = json!([]),
+            "revoked" => {
+                db.execute("DELETE FROM scopes WHERE s='a'", [])?;
+            }
+            "local" => {
+                db.execute("UPDATE facts SET local='忽略'", [])?;
+            }
+            "done" | "withdrawn" => {
+                v["items"][0]["revision"] = json!(3);
+                v["items"][0]["state"] = json!(mode);
+            }
+            _ => {}
+        }
+        assert_eq!(
+            data::apply(&mut db, "a", "g", Some("c2"), v).is_ok(),
+            mode != "revoked"
+        );
+        assert_eq!(data::take(&mut db, false)?.is_some(), want, "{mode}");
+        assert!(data::take(&mut db, false)?.is_none());
+    }
+    Ok(())
+}
+#[test]
+fn recovery_snooze_generation() -> Result<()> {
+    let (mut db, _) = ready_job()?;
+    db.execute("UPDATE facts SET snooze=unixepoch()+600", [])?;
+    let mut waiting = cases()[3]["result"].clone();
+    waiting["items"][0]["state"] = json!("waiting");
+    data::apply(&mut db, "a", "g", Some("c2"), waiting)?;
+    data::apply(&mut db, "a", "g", Some("c4"), cases()[5]["result"].clone())?;
+    assert!(data::take(&mut db, false)?.is_some());
+    Ok(())
+}
+#[test]
+fn recovery_offline() -> Result<()> {
+    let (mut db, job) = ready_job()?;
+    for _ in 0..3 {
+        job.failed(
+            &mut db,
+            &crate::bridge::Fault::Rpc(-32002, "offline".into()).into(),
+        )?;
+    }
+    assert_eq!(count(&db, "SELECT failures FROM feed_prior"), 0);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM scopes JOIN packages USING(id) WHERE stale AND cursor='c2' AND digest='test'"
+        ),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn recovery_cursor_expired() -> Result<()> {
+    use crate::bridge::Fault;
+    for fail in [false, true] {
+        let (mut db, job) = ready_job()?;
+        db.execute("UPDATE scopes SET cursor='c7' WHERE s='a'", [])?;
+        let mut requests = vec![];
+        let res = job.sync(&mut db, &pipe::sid()?, |_, cursor| {
+            requests.push(json!(cursor));
+            if cursor.is_some() || fail {
+                return Err(Fault::Rpc(-32003, "expired".into()).into());
+            }
+            let mut item = cases()[1]["result"]["items"][0].clone();
+            item["key"] = json!("historical");
+            Ok(vec![
+                json!({"baseline":true,"next_cursor":"c9","items":[item]}),
+            ])
+        });
+        assert_eq!(requests, vec![json!("c7"), json!(null)]);
+        if fail {
+            assert!(!job.failed(&mut db, &res.unwrap_err())?);
+            assert!(
+                job.sync(&mut db, &pipe::sid()?, |_, _| panic!("retried"))
+                    .is_err()
+            );
+        } else {
+            res?;
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM scopes WHERE cursor='c9' AND NOT stale"
+                ),
+                1
+            );
+            assert_eq!(count(&db, "SELECT count(*) FROM notices WHERE pending"), 0);
+        }
+        assert!(data::take(&mut db, false)?.is_none());
+        assert_eq!(count(&db, "SELECT failures FROM feed_prior"), 0);
+    }
+    Ok(())
+}
+#[test]
+fn recovery_authorization_and_late_error() -> Result<()> {
+    let (mut db, job) = ready_job()?;
+    assert!(!job.failed(
+        &mut db,
+        &crate::bridge::Fault::Rpc(-32001, "auth".into()).into()
+    )?);
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM feed_health WHERE stopped"),
+        1
+    );
+    db.execute("UPDATE scopes SET epoch='new',stale=0", [])?;
+    assert!(!job.failed(&mut db, &crate::bridge::Fault::Exited.into())?);
+    assert_eq!(count(&db, "SELECT count(*) FROM scopes WHERE stale"), 0);
+    assert_eq!(count(&db, "SELECT failures FROM feed_prior"), 0);
+    Ok(())
+}
+
+#[test]
+fn snapshot_boundary_and_restart() -> Result<()> {
+    for size in [255, 256, 257, 513] {
+        let mut db = fixture()?;
+        db.execute(
+            "UPDATE scopes SET root='',identity='',owner=?",
+            [pipe::sid()?],
+        )?;
+        let job = Job {
+            s: "a".into(),
+            id: "p".into(),
+            epoch: "g".into(),
+            digest: "test".into(),
+        };
+        for n in 0..size {
+            scope::record(&db, "a", &format!("{n:032x}"), "", "approval")?;
+        }
+        let m = json!({"permissions":["progress"]});
+        let mut interrupted = size > 256;
+        let mut added = false;
+        let mut poll = |db: &Connection, cursor: Option<&str>| {
+            pages::fetch(db, &job, &m, cursor, |p| {
+                let events = p["events"].as_array().unwrap();
+                if !added {
+                    scope::record(db, "a", &format!("{size:032x}"), "", "approval")?;
+                    added = true;
+                } else if interrupted {
+                    interrupted = false;
+                    anyhow::bail!("page two stopped");
+                }
+                let items=events.iter().map(|e|json!({"key":e["key"],"revision":e["n"],"state":"actionable","title":"t","next":"n","evidence":["test"]})).collect::<Vec<_>>();
+                Ok(
+                    json!({"baseline":cursor.is_none(),"next_cursor":events.last().unwrap()["n"].to_string(),"items":items}),
+                )
+            })
+        };
+        if size > 256 {
+            assert!(job.sync(&mut db, &pipe::sid()?, &mut poll).is_err());
+            assert_eq!(count(&db, "SELECT count(*) FROM facts"), 0);
+            assert_eq!(
+                count(&db, "SELECT count(*) FROM scopes WHERE cursor IS NOT NULL"),
+                0
+            );
+        }
+        job.sync(&mut db, &pipe::sid()?, &mut poll)?;
+        assert_eq!(count(&db, "SELECT count(*) FROM facts"), size);
+        assert!(data::take(&mut db, false)?.is_none());
+        job.sync(&mut db, &pipe::sid()?, &mut poll)?;
+        assert!(data::take(&mut db, false)?.is_some());
+        assert!(data::take(&mut db, false)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_external_contract() -> Result<()> {
+    let m = json!({"snapshot_pages":true});
+    for changed in [false, true] {
+        let result = pages::external(&m, None, |request| {
+            let page = request["page"].as_i64().unwrap();
+            assert_eq!(
+                request["snapshot"],
+                if page == 0 { Value::Null } else { json!("s1") }
+            );
+            let mut item = cases()[1]["result"]["items"][0].clone();
+            item["key"] = json!(format!("item-{page}"));
+            Ok(
+                json!({"page":page,"more":page==0,"snapshot":if changed && page>0 {"s2"}else{"s1"},"items":[item],"baseline":true,"next_cursor":"watermark"}),
+            )
+        });
+        if changed {
+            assert!(result.is_err());
+            continue;
+        }
+        let mut db = fixture()?;
+        data::apply_pages(&mut db, "a", "g", None, result?)?;
+        assert_eq!(count(&db, "SELECT count(*) FROM facts"), 2);
+        assert_eq!(count(&db, "SELECT count(*) FROM notices"), 0);
+    }
+    let mut db = fixture()?;
+    let v = json!({"baseline":true,"next_cursor":"x","items":vec![cases()[0]["result"]["items"][0].clone();257]});
+    assert!(
+        data::apply(&mut db, "a", "g", None, v)
+            .unwrap_err()
+            .to_string()
+            .contains("256")
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires packaged AppContainer sample"]
+fn paged_package() -> Result<()> {
+    let t = Test::new()?;
+    let mut h = t.hub()?;
+    let dir = t.root.join("paged");
+    let source = t.pkg("example.review")?;
+    source.stage(&dir)?;
+    let mut m = source.m.clone();
+    m["id"] = json!(format!("external.qa-{}", &token()?[..8]));
+    m["snapshot_pages"] = json!(true);
+    fs::write(dir.join("plugin.json"), serde_json::to_vec(&m)?)?;
+    let p = Package::inspect(&dir)?;
+    h.install(&p)?;
+    wait(
+        &h,
+        "SELECT count(*) FROM scopes WHERE cursor='live' AND NOT stale",
+        1,
+    )?;
+    assert_eq!(count(&h.db, "SELECT count(*) FROM facts"), 514);
+    menu(&mut h)?;
+    let page = h
+        .actions
+        .iter()
+        .position(|a| matches!(a,menu::Action::Browse(v) if v.page==1))
+        .context("no second page")?;
+    let first = h
+        .actions
+        .iter()
+        .filter_map(|a| {
+            if let menu::Action::Edit(_, k) = a {
+                Some(k.clone())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(first.len(), 24);
+    h.select(std::ptr::null_mut(), 1000 + page, None)?;
+    menu(&mut h)?;
+    assert!(
+        h.actions
+            .iter()
+            .any(|a| matches!(a,menu::Action::Edit(_,k) if !first.contains(k)))
+    );
+    assert_eq!(
+        count(
+            &h.db,
+            "SELECT count(*) FROM feed_health WHERE gap AND NOT stopped"
+        ),
+        1
+    );
+    assert_eq!(count(&h.db, "SELECT count(*) FROM notices"), 1);
+    assert!(
+        data::take(&mut h.db, false)?
+            .unwrap()
+            .contains("New approval")
+    );
+    assert!(data::take(&mut h.db, false)?.is_none());
+    h.change(&p.id, None, true, false)?;
+    Ok(())
+}
+
+#[test]
+fn migrate_unattributed_failures_only_once() -> Result<()> {
+    let (db, _) = ready_job()?;
+    db.execute_batch("DROP TABLE feed_health; UPDATE feed_prior SET failures=3")?;
+    data::init(&db)?;
+    assert_eq!(count(&db, "SELECT failures FROM feed_prior"), 0);
+    db.execute("UPDATE feed_prior SET failures=1", [])?;
+    data::init(&db)?;
+    assert_eq!(count(&db, "SELECT failures FROM feed_prior"), 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM notices WHERE pending"), 1);
     Ok(())
 }

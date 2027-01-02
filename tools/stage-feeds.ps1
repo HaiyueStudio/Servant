@@ -13,4 +13,4 @@ foreach ($item in @('source.codex','source.studio','example.review')) {
     [IO.File]::WriteAllText((Join-Path $dir 'plugin.json'),$manifest,$utf8)
     if (!$demo) { $pins += "$item $((Get-FileHash $exe).Hash.ToLowerInvariant())" }
 }
-[IO.File]::WriteAllText((Join-Path (Resolve-Path src).Path 'feed-pins.txt'),($pins -join [Environment]::NewLine),$utf8)
+[IO.File]::WriteAllText((Join-Path (Resolve-Path src).Path 'feed-pins.txt'),($pins -join "`n"),$utf8)

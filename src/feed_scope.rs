@@ -72,7 +72,7 @@ pub fn matches(root: &str, id: &str, cwd: &Path) -> bool {
     .is_ok()
 }
 pub fn grant(db: &Connection, s: &str, epoch: &str, id: &str) -> Result<(String, String)> {
-    let (root,identity):(String,String)=db.query_row("SELECT root,identity FROM scopes JOIN packages USING(id) WHERE s=? AND epoch=? AND id=? AND enabled AND NOT paused",params![s,epoch,id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (root,identity):(String,String)=db.query_row("SELECT root,identity FROM scopes JOIN packages USING(id) WHERE s=? AND epoch=? AND id=? AND enabled AND NOT paused AND owner=?",params![s,epoch,id,crate::pipe::sid()?],|r|Ok((r.get(0)?,r.get(1)?)))?;
     if id == "source.codex" {
         ensure!(
             matches(&root, &identity, Path::new(&root)),
@@ -96,18 +96,4 @@ pub fn record(db: &Connection, s: &str, k: &str, t: &str, stage: &str) -> Result
         params![s, k, t, stage],
     )?;
     Ok(())
-}
-
-pub fn open(path: &Path) -> Result<Connection> {
-    let db = Connection::open(path)?;
-    db.busy_timeout(std::time::Duration::from_millis(400))?;
-    db.execute_batch("PRAGMA foreign_keys=ON;PRAGMA secure_delete=ON;")?;
-    Ok(db)
-}
-pub fn plain(s: &str, n: usize) -> bool {
-    !s.trim().is_empty()
-        && s.chars().count() <= n
-        && !s
-            .chars()
-            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
 }

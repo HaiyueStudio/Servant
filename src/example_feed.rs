@@ -54,6 +54,7 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("use --stdio, --standalone --input, --version or --describe"),
     }
     let mut ready = false;
+    let mut expired = false;
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         ensure!(line.len() < 262144);
@@ -66,6 +67,31 @@ fn main() -> Result<()> {
             "initialize" if !ready && p["protocol"] == 1 && p["grants"] == json!([]) => {
                 ready = true;
                 out["result"] = json!({"id":m["id"],"version":m["version"],"protocol":1,"services":["work.feed/v1"]});
+            }
+            "feed.poll" if ready && m["snapshot_pages"] == true => {
+                if p["cursor"].is_null() {
+                    let page = p["page"].as_u64().context("page")?;
+                    ensure!(
+                        page < 3
+                            && if page == 0 {
+                                p["snapshot"].is_null()
+                            } else {
+                                p["snapshot"] == "sample"
+                            }
+                    );
+                    let items=(page*256..((page+1)*256).min(513)).map(|n|json!({"key":format!("item-{n}"),"revision":1,"title":format!("Item {n}"),"state":"actionable","next":"Review","evidence":[format!("ref-{n}")]})).collect::<Vec<_>>();
+                    out["result"] = json!({"baseline":true,"next_cursor":if expired {"fresh"}else{"c7"},"snapshot":"sample","page":page,"more":page<2,"items":items});
+                } else if p["cursor"] == "c7" {
+                    expired = true;
+                    out["error"] = json!({"code":-32003,"message":"expired"});
+                } else {
+                    let items = if p["cursor"] == "fresh" {
+                        json!([{"key":"new","revision":1,"title":"New approval","state":"actionable","next":"Review","evidence":["ref-new"]}])
+                    } else {
+                        json!([])
+                    };
+                    out["result"] = json!({"baseline":false,"next_cursor":"live","items":items});
+                }
             }
             "feed.poll" if ready => match poll(p) {
                 Ok(v) => out["result"] = v,

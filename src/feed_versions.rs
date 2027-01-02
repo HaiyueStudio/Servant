@@ -20,13 +20,66 @@ fn number(p: &Package) -> Result<Vec<u32>> {
         .collect::<Result<Vec<_>, _>>()?)
 }
 impl Hub {
+    // Bundled components are pinned to the current host build. A previous
+    // installation can be refreshed without uninstalling user grants or cards.
+    pub(super) fn replace_bundled(&mut self, p: &Package) -> Result<()> {
+        ensure!(
+            matches!(p.id.as_str(), "source.codex" | "source.studio")
+                && p.m["permissions"] != json!([])
+        );
+        let id = &p.id;
+        let old: String =
+            self.db
+                .query_row("SELECT digest FROM packages WHERE id=?", [id], |r| r.get(0))?;
+        ensure!(old != p.digest, "内置组件已与当前宿主一致");
+        let base = self.path.parent().unwrap();
+        let dest = pkg::dir(base, &p.digest)?;
+        if !dest.try_exists()? {
+            let tmp = base.join(token()?);
+            p.stage(&tmp)?;
+            fs::rename(tmp, dest)?;
+        }
+        let _verified = pkg::installed(&self.path, id, &p.digest)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let keys = tx
+            .prepare("SELECT s FROM scopes WHERE id=?")?
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for s in &keys {
+            ensure!(
+                tx.execute(
+                    "UPDATE scopes SET epoch=?,stale=1 WHERE owner=? AND s=?",
+                    [&token()?, &self.owner, s]
+                )? == 1
+            );
+            tx.execute("DELETE FROM feed_watermarks WHERE s=?", [s])?;
+        }
+        ensure!(
+            tx.execute(
+                "UPDATE packages SET digest=? WHERE id=? AND digest=?",
+                [&p.digest, id, &old]
+            )? == 1
+        );
+        tx.execute(
+            "INSERT OR IGNORE INTO feed_files(id,digest) VALUES(?,?)",
+            [id, &p.digest],
+        )?;
+        tx.commit()?;
+        for s in keys {
+            self.workers.remove(&s);
+        }
+        self.version_note = "已更新内置来源。旧版项目 Hook 请移除并重新配置。".into();
+        self.refresh()
+    }
     pub(super) fn upgrade(&mut self, p: Package) -> Result<()> {
         ensure!(
             self.upgrade.is_none() && p.m["permissions"] == json!([]),
             "仅支持无额外权限的第三方来源"
         );
         let (old,s,e,cursor):(String,String,String,Option<String>)=self.db.query_row(
-          "SELECT digest,s,epoch,cursor FROM packages JOIN scopes USING(id) WHERE id=? AND owner=? AND enabled AND NOT paused",
+          "SELECT digest,s,epoch,cursor FROM packages JOIN scopes USING(id) WHERE id=? AND owner=? AND enabled AND NOT paused AND s NOT IN (SELECT s FROM feed_health WHERE stopped)",
           [&p.id,&self.owner],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         let prev = pkg::installed(&self.path, &p.id, &old)?;
         ensure!(number(&p)? > number(&prev)?, "升级版本必须递增");
@@ -56,7 +109,7 @@ impl Hub {
             }
             let probe = || -> Result<()> {
                 let staged = pkg::installed(&path, &id, &digest)?;
-                let mut cmd = staged.command(&path, &s, &e);
+                let mut cmd = staged.command();
                 cmd.arg("--stdio");
                 let mut rpc = Process::isolated(cmd, &staged.m, true, Arc::default())?;
                 let mut isolated = Connection::open_in_memory()?;
@@ -66,10 +119,16 @@ impl Hub {
                     "INSERT INTO scopes(s,id,epoch,paused,cursor) VALUES(?,?,?,0,?)",
                     params![s, id, e, cursor],
                 )?;
-                let v = rpc.call(json!({"cursor":cursor}))?;
-                data::apply(&mut isolated, &s, &e, cursor.as_deref(), v)
+                let v = pages::external(&staged.m, cursor.as_deref(), |request| rpc.call(request))?;
+                data::apply_pages(&mut isolated, &s, &e, cursor.as_deref(), v)
             };
-            if probe().is_err() {
+            if let Err(e) = probe() {
+                if !matches!(
+                    e.downcast_ref::<crate::bridge::Fault>(),
+                    Some(crate::bridge::Fault::Protocol(_))
+                ) {
+                    return Err(e.context("候选暂未通过探测，保留当前版本"));
+                }
                 data::open(&path)?
                     .execute("UPDATE feed_files SET bad=1 WHERE digest=?", [&digest])?;
                 bail!("候选握手或游标探测失败，已隔离")
@@ -113,13 +172,17 @@ impl Hub {
                 [&token()?, &s, &epoch]
             )? == 1
         );
-        tx.execute("UPDATE notices SET pending=0 WHERE s=?", [&s])?;
         tx.execute("INSERT INTO scopes(s,id,epoch,paused,root,identity,owner,cursor) SELECT ?,id,?,0,root,identity,owner,cursor FROM scopes WHERE s=?",[&next,&token()?,&s])?;
         tx.execute("INSERT INTO facts SELECT ?,k,rev,state,body,title,step,local,manual,snooze,ready,changed FROM facts WHERE s=?",[&next,&s])?;
         tx.execute(
-            "INSERT INTO notices SELECT ?,k,ready,kind,0 FROM notices WHERE s=?",
+            "INSERT INTO notices SELECT ?,k,ready,kind,pending FROM notices WHERE s=?",
             [&next, &s],
         )?;
+        tx.execute(
+            "INSERT INTO feed_health SELECT ?,reason,stopped,gap FROM feed_health WHERE s=?",
+            [&next, &s],
+        )?;
+        tx.execute("UPDATE notices SET pending=0 WHERE s=?", [&s])?;
         tx.execute(
             "INSERT INTO feed_prior(id,archived,digest) VALUES(?,?,?)",
             [&id, &s, &old],
@@ -141,6 +204,24 @@ impl Hub {
                 [id],
             )?;
         }
+        // Only identical facts can receive newer local decisions automatically.
+        // Keep divergent edits private to this installation and owner for review.
+        let live: String = tx.query_row(
+            "SELECT s FROM scopes WHERE id=? AND s<>? AND owner=?",
+            params![id, s, self.owner],
+            |r| r.get(0),
+        )?;
+        let conflicts=tx.execute("INSERT INTO feed_conflicts
+            SELECT ?1,?2,n.k,n.rev,n.title,n.manual,n.local,n.snooze FROM facts n LEFT JOIN facts o ON o.s=?3 AND o.k=n.k
+            WHERE n.s=?4 AND (o.body IS NOT n.body OR o.ready IS NOT n.ready OR o.state IS NOT n.state)
+            AND (n.manual IS NOT o.manual OR n.local<>coalesce(o.local,'') OR n.snooze<>coalesce(o.snooze,0))",
+            params![id,self.owner,s,live])?;
+        tx.execute("UPDATE facts AS o SET manual=n.manual,local=n.local,snooze=n.snooze
+            FROM facts AS n WHERE o.s=? AND n.s=? AND o.k=n.k AND o.body=n.body AND o.ready=n.ready AND o.state=n.state",[&s,&live])?;
+        tx.execute("UPDATE notices AS o SET pending=EXISTS(
+            SELECT 1 FROM notices n JOIN facts f USING(s,k,ready) JOIN facts prior ON prior.s=o.s AND prior.k=o.k
+            WHERE n.s=?1 AND n.k=o.k AND n.ready=o.ready AND n.kind=o.kind AND n.pending AND f.body=prior.body AND f.state=prior.state AND f.local='')
+            WHERE o.s=?2",[&live,&s])?;
         tx.execute("UPDATE packages SET digest=? WHERE id=?", [&old, id])?;
         tx.execute("DELETE FROM scopes WHERE id=? AND s<>?", [id, &s])?;
         tx.execute("DELETE FROM feed_prior WHERE id=?", [id])?;
@@ -155,6 +236,10 @@ impl Hub {
             "已恢复上一版、卡片和游标"
         }
         .into();
+        if conflicts > 0 {
+            self.version_note
+                .push_str(&format!(" · {conflicts} 项人工修改待核对"));
+        }
         self.refresh()
     }
     pub(super) fn maintain(&mut self) -> Result<()> {

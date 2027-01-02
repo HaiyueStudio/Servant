@@ -6,11 +6,20 @@ use windows_sys::Win32::{
     System::Com::CoTaskMemFree,
     UI::{Shell::*, WindowsAndMessaging::*},
 };
+#[derive(Clone, Default)]
+pub(super) struct View {
+    scope: Option<String>,
+    oldest: bool,
+    pub(super) page: i64,
+}
 #[derive(Clone)]
 pub(super) enum Action {
+    Browse(View),
+    Label(String, String),
     Install(Option<PathBuf>),
     Add,
     Upgrade(String),
+    Bundled(String),
     Rollback(String),
     Navigate(String, String),
     Clear(String),
@@ -65,6 +74,9 @@ impl Hub {
     pub fn menu(&mut self, parent: HMENU) -> Result<()> {
         use Action::*;
         let m = sub(parent, "工作卡片与任务来源");
+        if self.sync_error {
+            line(m, MF_GRAYED, 0, "工作同步异常，正在重试");
+        }
         if !self.version_note.is_empty() {
             line(m, MF_GRAYED, 0, &self.version_note);
         }
@@ -103,7 +115,9 @@ impl Hub {
                 if enabled { "停用" } else { "启用" },
                 Change(id.clone(), None, false, !enabled),
             );
-            if !matches!(id.as_str(), "source.codex" | "source.studio") {
+            if matches!(id.as_str(), "source.codex" | "source.studio") {
+                item(p, actions, "更新为随宿主发行的组件…", Bundled(id.clone()));
+            } else {
                 if enabled {
                     item(p, actions, "选择新版来源包…", Upgrade(id.clone()));
                 }
@@ -130,18 +144,22 @@ impl Hub {
                 );
             }
             let mut scopes = self.db.prepare(
-                "SELECT s,root,identity,owner,paused,stale,coalesce(datetime(synced,'unixepoch','localtime'),'尚未同步'),(SELECT count(*) FROM events WHERE events.s=scopes.s),hook IS NOT NULL FROM scopes WHERE id=? AND s NOT IN (SELECT archived FROM feed_prior) ORDER BY root",
+                "SELECT s,root,identity,owner,paused,stale,coalesce(datetime(synced,'unixepoch','localtime'),'尚未同步'),(SELECT count(*) FROM events WHERE events.s=scopes.s),hook IS NOT NULL,coalesce((SELECT reason FROM feed_health h WHERE h.s=scopes.s),''),coalesce((SELECT name FROM feed_labels l WHERE l.s=scopes.s),'') FROM scopes WHERE id=? AND s NOT IN (SELECT archived FROM feed_prior) ORDER BY root",
             )?;
             let mut list = scopes.query([&id])?;
             while let Some(row) = list.next()? {
                 let s: String = row.get(0)?;
                 let root: String = row.get(1)?;
                 let paused: bool = row.get(4)?;
-                let name = if root.is_empty() {
+                let label: String = row.get(10)?;
+                let name = if !label.is_empty() {
+                    &label
+                } else if root.is_empty() {
                     "默认配置"
                 } else {
                     root.trim_start_matches(r"\\?\")
                 };
+                let reason: String = row.get(9)?;
                 let status = if !enabled {
                     "停用"
                 } else if paused {
@@ -152,6 +170,8 @@ impl Hub {
                     && !scope::matches(&root, &row.get::<_, String>(2)?, Path::new(&root))
                 {
                     "项目身份变化，请重新授权"
+                } else if !reason.is_empty() {
+                    &reason
                 } else if row.get::<_, bool>(5)? {
                     "等待刷新，请核实程序或授权"
                 } else {
@@ -168,6 +188,26 @@ impl Hub {
                         row.get::<_, i64>(7)?
                     ),
                 );
+                if row.get::<_, String>(3)? == self.owner {
+                    item(
+                        d,
+                        actions,
+                        "只看此范围的卡片",
+                        Browse(View {
+                            scope: Some(s.clone()),
+                            ..View::default()
+                        }),
+                    );
+                    if !root.is_empty() {
+                        line(d, MF_GRAYED, 0, &display(&root));
+                        item(
+                            d,
+                            actions,
+                            "设置本机项目名…",
+                            Label(s.clone(), label.clone()),
+                        );
+                    }
+                }
                 if !root.is_empty() {
                     let installed: bool = row.get(8)?;
                     if installed || enabled && !paused {
@@ -179,7 +219,7 @@ impl Hub {
                             } else {
                                 "配置项目 Hook…"
                             },
-                            Hooks(s.clone(), !installed, name.to_owned()),
+                            Hooks(s.clone(), !installed, root.clone()),
                         );
                     }
                     item(d, actions, "清除本地记录并保留授权…", Clear(s.clone()));
@@ -211,10 +251,70 @@ impl Hub {
             );
         }
         line(m, MF_SEPARATOR, 0, "");
-        let mut q=self.db.prepare("SELECT s,k,id,root,title,coalesce(manual,step),state,local,NOT enabled OR paused OR stale OR (id IN ('source.codex','source.studio') AND NOT EXISTS (SELECT 1 FROM events e WHERE e.s=facts.s AND e.k=facts.k AND e.n=facts.rev)),snooze>unixepoch(),rev,body FROM facts JOIN scopes USING(s) JOIN packages USING(id) WHERE owner=? AND s NOT IN (SELECT archived FROM feed_prior) ORDER BY local='' DESC,state='actionable' DESC,changed DESC,facts.rowid DESC LIMIT 24")?;
-        let mut rows = q.query([&self.owner])?;
+        let view = &self.view;
+        let nav = sub(
+            m,
+            &format!(
+                "查看全部 · 第 {} 页 · {} · {}",
+                view.page + 1,
+                if view.scope.is_some() {
+                    "已筛选"
+                } else {
+                    "全部范围"
+                },
+                if view.oldest {
+                    "等待最久优先"
+                } else {
+                    "待处理优先"
+                }
+            ),
+        );
+        item(nav, actions, "全部范围 · 首页", Browse(View::default()));
+        item(
+            nav,
+            actions,
+            if view.oldest {
+                "待处理优先"
+            } else {
+                "等待最久优先"
+            },
+            Browse(View {
+                page: 0,
+                oldest: !view.oldest,
+                ..view.clone()
+            }),
+        );
+        if view.page > 0 {
+            item(
+                nav,
+                actions,
+                "上一页",
+                Browse(View {
+                    page: view.page - 1,
+                    ..view.clone()
+                }),
+            );
+        }
+        let mut q=self.db.prepare("SELECT s,k,id,root,title,coalesce(manual,step),state,local,NOT enabled OR paused OR stale OR (id IN ('source.codex','source.studio') AND NOT EXISTS (SELECT 1 FROM events e WHERE e.s=facts.s AND e.k=facts.k AND e.n=facts.rev)),snooze>unixepoch(),rev,body,coalesce((SELECT name FROM feed_labels l WHERE l.s=facts.s),''),max(0,unixepoch()-changed)/60
+            FROM facts JOIN scopes USING(s) JOIN packages USING(id)
+            WHERE owner=?1 AND s NOT IN (SELECT archived FROM feed_prior) AND (?2 IS NULL OR s=?2)
+            ORDER BY local='' DESC,CASE WHEN ?3 THEN state IN ('waiting','actionable') ELSE state='actionable' END DESC,
+            CASE WHEN ?3 THEN changed ELSE -changed END,facts.rowid DESC LIMIT 25 OFFSET ?4")?;
+        let mut rows = q.query(params![self.owner, view.scope, view.oldest, view.page * 24])?;
         let mut count = 0;
         while let Some(r) = rows.next()? {
+            if count == 24 {
+                item(
+                    nav,
+                    actions,
+                    "下一页",
+                    Browse(View {
+                        page: view.page + 1,
+                        ..view.clone()
+                    }),
+                );
+                break;
+            }
             count += 1;
             let s: String = r.get(0)?;
             let k: String = r.get(1)?;
@@ -224,6 +324,8 @@ impl Hub {
                 .file_name()
                 .and_then(|p| p.to_str())
                 .unwrap_or(&id);
+            let label: String = r.get(12)?;
+            let project = if label.is_empty() { project } else { &label };
             let local: String = r.get(7)?;
             let state: String = r.get(6)?;
             let status = if !local.is_empty() {
@@ -251,6 +353,12 @@ impl Hub {
                 ),
             );
             line(c, MF_GRAYED, 0, &r.get::<_, String>(5)?);
+            line(
+                c,
+                MF_GRAYED,
+                0,
+                &format!("距上次变化 {} 分钟", r.get::<_, i64>(13)?),
+            );
             let body: serde_json::Value = serde_json::from_str(&r.get::<_, String>(11)?)?;
             line(
                 c,
@@ -280,6 +388,31 @@ impl Hub {
         if count == 0 {
             line(m, MF_GRAYED, 0, "暂无工作卡片")
         }
+        let mut conflicts=self.db.prepare("SELECT id,title,rev,manual,local,snooze FROM feed_conflicts WHERE owner=? ORDER BY rowid DESC LIMIT 24")?;
+        let mut rows = conflicts.query([&self.owner])?;
+        while let Some(r) = rows.next()? {
+            let p = sub(
+                m,
+                &format!(
+                    "回退待核对 · {} · {} · r{}",
+                    r.get::<_, String>(0)?,
+                    display(&r.get::<_, String>(1)?),
+                    r.get::<_, i64>(2)?
+                ),
+            );
+            line(
+                p,
+                MF_GRAYED,
+                0,
+                &format!(
+                    "{} · {}",
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(3)?
+                        .as_deref()
+                        .unwrap_or("未指定下一步")
+                ),
+            );
+        }
         let saved = sub(m, "独立保存的事项");
         let mut q = self
             .db
@@ -299,6 +432,31 @@ impl Hub {
         monitor: Option<&crate::monitor::Monitor>,
     ) -> Result<()> {
         match self.actions.get(id - 1000).context("菜单已过期")?.clone() {
+            Action::Browse(view) => {
+                self.view = view;
+            }
+            Action::Label(s, mut label) => {
+                if edit_step(hwnd, &mut label, "本机项目名 · 留空恢复目录名")? {
+                    ensure!(
+                        label.is_empty() || data::plain(&label, 48),
+                        "请输入最多 48 字的单行名称"
+                    );
+                    self.db.execute("INSERT OR REPLACE INTO feed_labels SELECT s,? FROM scopes WHERE s=? AND owner=?",params![label,s,self.owner])?;
+                }
+            }
+            Action::Bundled(id) => {
+                let p = Package::inspect(
+                    &std::env::current_exe()?.with_file_name("sources").join(&id),
+                )?;
+                ensure!(p.id == id);
+                if confirm(
+                    hwnd,
+                    "更新内置进度来源",
+                    "保留项目授权和工作卡片，切换至当前宿主内置的隔离组件。旧版项目 Hook 需移除后重新配置和信任。继续？",
+                ) {
+                    self.replace_bundled(&p)?;
+                }
+            }
             Action::Upgrade(id) => {
                 if let Some(dir) = pick(hwnd, "选择同一来源的新版文件夹") {
                     let p = Package::inspect(&dir)?;
@@ -322,7 +480,7 @@ impl Hub {
                 if confirm(
                     hwnd,
                     "回退工作来源",
-                    "恢复旧程序和升级时的卡片与游标。升级后的自动数据不会合并，独立保存事项保留。继续？",
+                    "恢复旧程序和升级时的卡片与游标。相同事项和修订保留人工修改，冲突单列待核对。升级后的自动数据不会合并。继续？",
                 ) {
                     self.restore(&id, false)?;
                 }
@@ -412,7 +570,7 @@ impl Hub {
                     [&s, &k],
                     |r| r.get(0),
                 )?;
-                if edit_step(hwnd, &mut v)? {
+                if edit_step(hwnd, &mut v, "我的下一步 · 留空恢复来源文字")? {
                     ensure!(
                         v.is_empty() || data::plain(&v, 240),
                         "请填写最多 240 个字的单行文本"
@@ -473,7 +631,7 @@ impl Hub {
 }
 
 // Native modal editor. No shell, clipboard or model involved.
-fn edit_step(owner: HWND, value: &mut String) -> Result<bool> {
+fn edit_step(owner: HWND, value: &mut String, title: &str) -> Result<bool> {
     use windows_sys::Win32::{
         Foundation::{LPARAM, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
@@ -520,7 +678,7 @@ fn edit_step(owner: HWND, value: &mut String) -> Result<bool> {
         0,
         0,
     ];
-    buf.extend(wide("我的下一步 · 留空恢复来源文字"));
+    buf.extend(wide(title));
     for (x, y, width, id, class, mode, name) in [
         (7, 8, 246, 101, 0x81, WS_BORDER | ES_AUTOHSCROLL as u32, ""),
         (144, 36, 52, 1, 0x80, BS_DEFPUSHBUTTON as u32, "保存"),

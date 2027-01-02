@@ -2,7 +2,7 @@
 use crate::wardrobe::regular;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -40,6 +40,8 @@ struct Manifest {
     permissions: Vec<String>,
     activation: String,
     state_schema: u32,
+    #[serde(default, rename = "snapshot_pages")]
+    _pages: bool,
 }
 pub struct Package {
     pub id: String,
@@ -164,18 +166,13 @@ impl Package {
         ensure!(Self::inspect(dir)?.digest == self.digest);
         Ok(())
     }
-    pub fn command(&self, db: &Path, s: &str, epoch: &str) -> Command {
+    pub fn command(&self) -> Command {
         let mut cmd = Command::new(self.dir.join(&self.entry));
         cmd.current_dir(&self.dir).env_clear();
         for k in ["SystemRoot", "WINDIR", "COMPUTERNAME"] {
             if let Some(v) = std::env::var_os(k) {
                 cmd.env(k, v);
             }
-        }
-        if self.m["permissions"] != json!([]) {
-            cmd.env("HY_SCOPE", s)
-                .env("HY_EPOCH", epoch)
-                .env("HY_STORE", db);
         }
         cmd
     }
@@ -185,7 +182,16 @@ pub fn dir(base: &Path, digest: &str) -> Result<PathBuf> {
     Ok(base.join(digest))
 }
 pub fn installed(db: &Path, id: &str, digest: &str) -> Result<Package> {
-    let p = Package::inspect(&dir(db.parent().context("无来源目录")?, digest)?)?;
-    ensure!(p.id == id && p.digest == digest, "来源包与确认时不一致");
+    let p = Package::inspect(&dir(db.parent().context("无来源目录")?, digest)?).map_err(|e| {
+        if e.is::<std::io::Error>() {
+            e
+        } else {
+            e.context(crate::bridge::Fault::Protocol("来源包无法通过验证"))
+        }
+    })?;
+    ensure!(
+        p.id == id && p.digest == digest,
+        crate::bridge::Fault::Protocol("来源包与确认时不一致")
+    );
     Ok(p)
 }

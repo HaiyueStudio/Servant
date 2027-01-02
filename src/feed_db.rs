@@ -1,13 +1,41 @@
-//! Host-owned work.feed v1 data. Only the two pinned adapters can access the event table.
-pub use crate::feed_scope::{open, plain};
-use anyhow::{Result, bail, ensure};
+//! Host-owned work.feed v1 data. No provider has a database handle.
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+pub fn open(path: &Path) -> Result<Connection> {
+    let db = Connection::open(path)?;
+    db.busy_timeout(std::time::Duration::from_millis(400))?;
+    db.execute_batch("PRAGMA foreign_keys=ON;PRAGMA secure_delete=ON;")?;
+    Ok(db)
+}
+pub fn plain(s: &str, n: usize) -> bool {
+    !s.trim().is_empty()
+        && s.chars().count() <= n
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+}
+
 pub fn init(db: &Connection) -> Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS packages(id TEXT PRIMARY KEY,digest TEXT,enabled INTEGER);
+    // Older builds counted all connection errors. Do not inherit unclassified
+    // strikes as evidence against a package when upgrading an existing store.
+    let legacy = !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed_health')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS packages(id TEXT PRIMARY KEY,digest TEXT,enabled INTEGER);
     CREATE TABLE IF NOT EXISTS scopes(s TEXT PRIMARY KEY,id TEXT REFERENCES packages ON DELETE CASCADE,
       epoch TEXT,paused INTEGER,root TEXT,identity TEXT,owner TEXT,cursor TEXT,stale INTEGER DEFAULT 1,synced INTEGER,hook TEXT,hook_sha TEXT,hook_created INTEGER);
+    CREATE TABLE IF NOT EXISTS feed_labels(s TEXT PRIMARY KEY REFERENCES scopes ON DELETE CASCADE,name TEXT);
+    CREATE TABLE IF NOT EXISTS feed_conflicts(id TEXT REFERENCES packages ON DELETE CASCADE,owner TEXT,
+        k TEXT,rev INTEGER,title TEXT,manual TEXT,local TEXT,snooze INTEGER);
+    CREATE TABLE IF NOT EXISTS feed_watermarks(s TEXT PRIMARY KEY REFERENCES scopes ON DELETE CASCADE,epoch TEXT,n INTEGER);
+    CREATE TABLE IF NOT EXISTS feed_health(s TEXT PRIMARY KEY REFERENCES scopes ON DELETE CASCADE,
+      reason TEXT NOT NULL DEFAULT '', stopped INTEGER NOT NULL DEFAULT 0, gap INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS feed_prior(id TEXT PRIMARY KEY REFERENCES packages ON DELETE CASCADE,archived TEXT REFERENCES scopes ON DELETE CASCADE,digest TEXT,failures INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS feed_files(id TEXT REFERENCES packages ON DELETE CASCADE,digest TEXT PRIMARY KEY,bad INTEGER DEFAULT 0);
     INSERT OR IGNORE INTO feed_files(id,digest) SELECT id,digest FROM packages;
@@ -16,10 +44,15 @@ pub fn init(db: &Connection) -> Result<()> {
       ready INTEGER DEFAULT 0,changed INTEGER,PRIMARY KEY(s,k));
     CREATE TABLE IF NOT EXISTS notices(s TEXT,k TEXT,ready INTEGER,kind TEXT,pending INTEGER,
       PRIMARY KEY(s,k,ready,kind),FOREIGN KEY(s,k) REFERENCES facts ON DELETE CASCADE);
+    CREATE INDEX IF NOT EXISTS queued_notices ON notices(s,k) WHERE pending;
     CREATE TABLE IF NOT EXISTS saved(title TEXT,step TEXT,PRIMARY KEY(title,step));
     CREATE TABLE IF NOT EXISTS events(n INTEGER PRIMARY KEY AUTOINCREMENT,s TEXT REFERENCES scopes ON DELETE CASCADE,
       k TEXT,turn TEXT,stage TEXT,stamp INTEGER DEFAULT(unixepoch()),UNIQUE(s,k));
     CREATE TABLE IF NOT EXISTS seen(s TEXT REFERENCES scopes ON DELETE CASCADE,t TEXT,PRIMARY KEY(s,t));")?;
+    if legacy {
+        tx.execute("UPDATE feed_prior SET failures=0", [])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 #[derive(Deserialize)]
@@ -43,6 +76,7 @@ struct Item {
 fn reference(s: &str) -> bool {
     plain(s, 128) && !s.contains(['\\', '/', '<', '>', '@', ' ', '&', '?', '='])
 }
+#[cfg(test)]
 pub fn apply(
     db: &mut Connection,
     s: &str,
@@ -50,12 +84,42 @@ pub fn apply(
     cursor: Option<&str>,
     result: serde_json::Value,
 ) -> Result<()> {
-    let b: Batch = serde_json::from_value(result)?;
-    ensure!(b.baseline == cursor.is_none() && plain(&b.next_cursor, 512) && b.items.len() <= 256);
+    apply_pages(db, s, epoch, cursor, vec![result])
+}
+pub fn apply_pages(
+    db: &mut Connection,
+    s: &str,
+    epoch: &str,
+    cursor: Option<&str>,
+    pages: Vec<serde_json::Value>,
+) -> Result<()> {
+    ensure!(!pages.is_empty() && pages.len() <= 128 && (cursor.is_none() || pages.len() == 1));
+    let mut all = None::<Batch>;
+    for page in pages {
+        let mut part: Batch = serde_json::from_value(page)?;
+        ensure!(part.baseline == cursor.is_none() && plain(&part.next_cursor, 512));
+        ensure!(
+            part.items.len() <= 256,
+            "work.feed/v1 每页最多 256 项，请启用快照分页"
+        );
+        if let Some(first) = &mut all {
+            ensure!(first.next_cursor == part.next_cursor);
+            first.items.append(&mut part.items);
+        } else {
+            all = Some(part)
+        }
+    }
+    let b = all.context("缺少基线")?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     ensure!(tx.execute("UPDATE scopes SET cursor=?4,stale=0,synced=CASE WHEN stale OR cursor IS NOT ?4 OR synced<unixepoch()-60 THEN unixepoch() ELSE synced END WHERE s=?1 AND epoch=?2 AND cursor IS ?3 AND paused=0 AND id IN (SELECT id FROM packages WHERE enabled)",params![s,epoch,cursor,b.next_cursor])?==1,"读取位置或授权已失效");
     tx.execute("UPDATE feed_prior SET failures=0 WHERE failures>0 AND id=(SELECT id FROM scopes WHERE s=?)",[s])?;
+    tx.execute("UPDATE feed_health SET reason=CASE WHEN gap THEN '已重新同步，历史可能缺失' ELSE '' END,stopped=0 WHERE s=? AND (stopped OR reason<>'')",[s])?;
     let mut keys = std::collections::HashSet::new();
+    if b.baseline {
+        tx.execute("DELETE FROM feed_watermarks WHERE s=?", [s])?;
+        // Only a complete snapshot can confirm which previously queued cards still exist.
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS baseline_keys(k TEXT PRIMARY KEY); DELETE FROM baseline_keys;")?;
+    }
     for f in &b.items {
         let k = &f.key;
         ensure!(
@@ -71,6 +135,9 @@ pub fn apply(
                 && (1..=8).contains(&f.evidence.len())
                 && f.evidence.iter().all(|e| reference(e))
         );
+        if b.baseline {
+            tx.execute("INSERT INTO baseline_keys VALUES(?)", [k])?;
+        }
         let body = serde_json::to_string(f)?;
         let old = tx
             .query_row(
@@ -89,19 +156,34 @@ pub fn apply(
             if f.revision == *rev && prev != &body {
                 bail!("同一修订内容冲突")
             }
+            ensure!(!b.baseline || f.revision >= *rev, "基线修订倒退");
+            if b.baseline && f.revision == *rev {
+                // A key omitted from an older snapshot may reappear unchanged.
+                tx.execute(
+                    "UPDATE facts SET state=? WHERE s=? AND k=? AND state<>?",
+                    [&f.state, s, k, &f.state],
+                )?;
+            }
             if f.revision <= *rev {
                 continue;
             }
         }
         let edge = f.state == "actionable" && old.is_none_or(|(_, _, v)| v != "actionable");
         tx.execute("INSERT INTO facts(s,k,rev,body,state,title,step,ready,changed) VALUES(?,?,?,?,?,?,?,?,unixepoch())
-          ON CONFLICT(s,k) DO UPDATE SET rev=excluded.rev,body=excluded.body,state=excluded.state,title=excluded.title,step=excluded.step,ready=ready+excluded.ready,changed=unixepoch()",params![s,k,f.revision,body,f.state,f.title,f.next,edge])?;
-        if f.state != "actionable" || b.baseline {
+          ON CONFLICT(s,k) DO UPDATE SET rev=excluded.rev,body=excluded.body,state=excluded.state,title=excluded.title,step=excluded.step,snooze=CASE WHEN excluded.ready THEN 0 ELSE snooze END,ready=ready+excluded.ready,changed=unixepoch()",params![s,k,f.revision,body,f.state,f.title,f.next,edge])?;
+        if f.state != "actionable" || edge {
             tx.execute("UPDATE notices SET pending=0 WHERE s=? AND k=?", [s, k])?;
         }
         if edge && !b.baseline {
             tx.execute("INSERT INTO notices SELECT s,k,ready,'ready',1 FROM facts WHERE s=? AND k=? AND local='' ",[s,k])?;
         }
+    }
+    if b.baseline {
+        tx.execute(
+            "UPDATE notices SET pending=0 WHERE s=? AND k NOT IN (SELECT k FROM baseline_keys)",
+            [s],
+        )?;
+        tx.execute("UPDATE facts SET state='withdrawn' WHERE s=? AND k NOT IN (SELECT k FROM baseline_keys) AND state NOT IN ('done','withdrawn')",[s])?;
     }
     tx.commit()?;
     Ok(())
@@ -111,14 +193,23 @@ pub fn take(db: &mut Connection, quiet: bool) -> Result<Option<String>> {
     if quiet {
         return Ok(None);
     }
+    // Avoid taking a write reservation on every idle UI tick.
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM notices WHERE pending)",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let sid = crate::pipe::sid()?;
     let n=tx.query_row("SELECT n.rowid,id,title,coalesce(manual,step),root,identity,owner
       FROM notices n JOIN facts USING(s,k,ready) JOIN scopes USING(s) JOIN packages USING(id)
-      WHERE pending AND state='actionable' AND local='' AND snooze<=unixepoch() AND enabled AND NOT stale AND NOT paused
+      WHERE owner=? AND pending AND state='actionable' AND local='' AND snooze<=unixepoch() AND enabled AND NOT stale AND NOT paused
       AND (id NOT IN ('source.codex','source.studio') OR EXISTS (SELECT 1 FROM events e WHERE e.s=n.s AND e.k=n.k AND e.n=rev))
-      ORDER BY n.rowid LIMIT 1",[],|r|Ok((r.get::<_,i64>(0)?,format!("{} · {}　{}",r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?),r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))).optional()?;
+      ORDER BY n.rowid LIMIT 1",[&sid],|r|Ok((r.get::<_,i64>(0)?,format!("{} · {}　{}",r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?),r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))).optional()?;
     if let Some((_, _, root, id, owner)) = &n
-        && (owner != &crate::pipe::sid()?
+        && (owner != &sid
             || (!root.is_empty() && !crate::feed_scope::matches(root, id, Path::new(root))))
     {
         return Ok(None);

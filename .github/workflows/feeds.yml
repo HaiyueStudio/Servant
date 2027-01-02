@@ -1,0 +1,17 @@
+name: Windows work feed
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test without a connected account
+        shell: pwsh
+        run: |
+          ./tools/build.ps1 -Check
+          cargo test --release --locked --bin haiyue-pet -- --ignored --nocapture --test-threads=1 feeds::qa::boundary feeds::qa::external feeds::qa::local_hooks_isolated feeds::qa::upgrade_feed feeds::qa::paged_package
