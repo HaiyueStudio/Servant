@@ -18,6 +18,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[path = "feed_collector.rs"]
+mod collector;
+pub(crate) use collector::import;
 #[path = "feed_ingest.rs"]
 mod ingest;
 #[path = "feed_hooks.rs"]
@@ -59,6 +62,9 @@ impl Job {
         )?;
         let fault = e.downcast_ref::<Fault>();
         let (reason, stop) = match fault {
+            _ if e.is::<data::RevisionConflict>() => {
+                ("同一修订内容冲突，已暂停。请回退或核实后重新启用", true)
+            }
             Some(Fault::Rpc(-32001, _)) => ("未授权，核实后请重新启用", true),
             Some(Fault::Rpc(-32003, _)) => ("游标失效，请重新启用并核实历史", true),
             _ if resetting => ("重建基线失败，请核实授权后重新启用", true),
@@ -176,11 +182,13 @@ pub struct Hub {
     pub editing: bool,
     actions: Vec<menu::Action>,
     view: menu::View,
+    conflicts: (bool, i64),
     housekeeping: Instant,
     pub busy: bool,
     upgrade: Option<versions::Update>,
     version_note: String,
     sync_error: bool,
+    has_collector: bool,
 }
 impl Hub {
     pub fn open() -> Result<Self> {
@@ -222,17 +230,20 @@ impl Hub {
             editing: false,
             actions: vec![],
             view: menu::View::default(),
+            conflicts: (false, 0),
             housekeeping: Instant::now() - Duration::from_secs(10),
             busy: false,
             upgrade: None,
             version_note: String::new(),
             sync_error: false,
+            has_collector: false,
         };
         hub.refresh()?;
         Ok(hub)
     }
     fn refresh(&mut self) -> Result<()> {
-        let mut q=self.db.prepare("SELECT s,id,epoch,digest FROM scopes JOIN packages USING(id) WHERE enabled AND NOT paused AND owner=? AND s NOT IN (SELECT s FROM feed_health WHERE stopped)")?;
+        self.has_collector=self.db.query_row("SELECT EXISTS(SELECT 1 FROM feed_grants JOIN scopes USING(s) JOIN packages USING(id) WHERE enabled AND owner=? AND secret_hash IS NOT NULL)",[&self.owner],|r|r.get(0))?;
+        let mut q=self.db.prepare("SELECT s,id,epoch,digest FROM scopes JOIN packages USING(id) WHERE id NOT IN (SELECT id FROM feed_channels) AND enabled AND NOT paused AND owner=? AND s NOT IN (SELECT s FROM feed_health WHERE stopped)")?;
         let jobs = q
             .query_map([&self.owner], |r| {
                 Ok(Job {
@@ -279,7 +290,9 @@ impl Hub {
             "INSERT INTO feed_files(id,digest) VALUES(?,?)",
             [&p.id, &p.digest],
         )?;
-        if p.id != "source.codex" {
+        if p.m["collector_input"] == true {
+            tx.execute("INSERT INTO feed_channels VALUES(?)", [&p.id])?;
+        } else if p.id != "source.codex" {
             tx.execute(
                 "INSERT INTO scopes(s,id,epoch,paused,root,identity,owner) VALUES(?,?,?,0,'','',?)",
                 params![token()?, p.id, token()?, self.owner],
@@ -328,7 +341,9 @@ impl Hub {
             }
             tx.execute("UPDATE scopes SET paused=CASE WHEN ?1 THEN ?2 ELSE paused END,epoch=?3,cursor=NULL,stale=1 WHERE s=?4",params![project.is_some(),!on,token()?,s])?;
             tx.execute("UPDATE notices SET pending=0 WHERE s=?", [s])?;
+            tx.execute("UPDATE feed_grants SET secret_hash=NULL WHERE s=?", [s])?;
             tx.execute("DELETE FROM events WHERE s=?", [s])?;
+            tx.execute("DELETE FROM feed_replay WHERE s=?", [s])?;
             tx.execute("DELETE FROM feed_watermarks WHERE s=?", [s])?;
             tx.execute("DELETE FROM feed_health WHERE s=?", [s])?;
             tx.execute("DELETE FROM seen WHERE s=?", [s])?;
@@ -441,7 +456,7 @@ impl Hub {
         m: Option<&crate::monitor::Monitor>,
         quiet: bool,
     ) -> Result<Option<String>> {
-        if self.workers.is_empty() && self.upgrade.is_none() {
+        if self.workers.is_empty() && !self.has_collector && self.upgrade.is_none() {
             self.editing = false;
             self.busy = false;
             return Ok(None);

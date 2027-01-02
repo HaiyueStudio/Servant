@@ -75,7 +75,7 @@ impl Motion {
             Kind::Blast => {
                 let slot = if t < 0.36 {
                     0.
-                } else if t < 1.25 || (t * 2.6) as u32 % 3 == 0 {
+                } else if t < 1.25 || ((t * 2.6) as u32).is_multiple_of(3) {
                     1.
                 } else {
                     2.

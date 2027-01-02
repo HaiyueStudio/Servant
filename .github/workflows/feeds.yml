@@ -13,5 +13,12 @@ jobs:
       - name: Build and test without a connected account
         shell: pwsh
         run: |
+          rustc --version
+          cargo clippy --version
           ./tools/build.ps1 -Check
-          cargo test --release --locked --bin haiyue-pet -- --ignored --nocapture --test-threads=1 feeds::qa::boundary feeds::qa::external feeds::qa::local_hooks_isolated feeds::qa::upgrade_feed feeds::qa::paged_package
+      - name: Run packaged Windows feed tests
+        shell: pwsh
+        run: |
+          cargo build --release --locked --example feed-replay
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          cargo test --release --locked --bin haiyue-pet -- --ignored --nocapture --test-threads=1 feeds::qa::boundary feeds::qa::external feeds::qa::local_hooks_isolated feeds::qa::upgrade_feed feeds::qa::paged_package feeds::qa::upgrade_snapshot_and_delivery feeds::qa::collector_roundtrip

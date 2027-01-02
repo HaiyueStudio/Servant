@@ -42,6 +42,8 @@ struct Manifest {
     state_schema: u32,
     #[serde(default, rename = "snapshot_pages")]
     _pages: bool,
+    #[serde(default)]
+    collector_input: bool,
 }
 pub struct Package {
     pub id: String,
@@ -94,7 +96,8 @@ impl Package {
                 && v.activation == "on_demand"
                 && v.state_schema == 1
                 && v.args == ["--stdio"]
-                && v.requires.is_empty(),
+                && v.requires.is_empty()
+                && !(v.collector_input && (v._pages || !v.permissions.is_empty())),
             "协议、平台或依赖不兼容"
         );
         ensure!(

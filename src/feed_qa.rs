@@ -498,8 +498,8 @@ fn boundary() -> Result<()> {
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     menu(&mut h)?;
-    h.card(&a, &k, "独立保存")?;
-    h.card(&a, &k, "稍后 10 分钟")?;
+    h.card(&a, &k, "独立保存", &epoch, 1)?;
+    h.card(&a, &k, "稍后 10 分钟", &epoch, 1)?;
     ensure!(data::take(&mut h.db, false)?.is_none());
     h.change(CODEX, Some(&a), true, false)?;
     ensure!(
@@ -997,5 +997,391 @@ fn migrate_unattributed_failures_only_once() -> Result<()> {
     data::init(&db)?;
     assert_eq!(count(&db, "SELECT failures FROM feed_prior"), 1);
     assert_eq!(count(&db, "SELECT count(*) FROM notices WHERE pending"), 1);
+    Ok(())
+}
+
+#[test]
+fn baseline_snooze_is_explicit_and_generation_bound() -> Result<()> {
+    for outcome in [
+        "show",
+        "done",
+        "withdrawn",
+        "已忽略",
+        "已完成",
+        "revoked",
+        "new",
+    ] {
+        let t = Test::new()?;
+        let mut h = t.hub()?;
+        h.db = fixture()?;
+        h.db.execute("UPDATE scopes SET owner=?,identity='',root=''", [&h.owner])?;
+        let mut batch = cases()[1]["result"].clone();
+        batch["baseline"] = json!(true);
+        data::apply(&mut h.db, "a", "g", None, batch)?;
+        assert!(data::take(&mut h.db, false)?.is_none());
+        let book = |h: &mut Hub| h.card("a", "demo-7", "稍后 10 分钟", "g", 1);
+        menu(&mut h)?;
+        let old_action = h
+            .actions
+            .iter()
+            .position(|v| matches!(v, menu::Action::Card(_, _, "稍后 10 分钟", _, _)))
+            .context("missing snooze")?
+            + 1000;
+        book(&mut h)?;
+        h.db.execute("UPDATE facts SET snooze=unixepoch()+3", [])?;
+        book(&mut h)?;
+        assert_eq!(
+            count(
+                &h.db,
+                "SELECT count(*) FROM facts WHERE snooze>unixepoch()+590"
+            ),
+            1
+        );
+        assert_eq!(count(&h.db, "SELECT count(*) FROM notices"), 1);
+        assert!(data::take(&mut h.db, false)?.is_none());
+        match outcome {
+            "done" | "withdrawn" | "new" => {
+                let mut v = cases()[3]["result"].clone();
+                if outcome == "done" {
+                    v["items"][0]["state"] = json!("done");
+                }
+                data::apply(&mut h.db, "a", "g", Some("c2"), v)?;
+                if outcome == "new" {
+                    data::apply(
+                        &mut h.db,
+                        "a",
+                        "g",
+                        Some("c4"),
+                        cases()[5]["result"].clone(),
+                    )?;
+                    assert!(book(&mut h).is_err());
+                    assert!(h.select(std::ptr::null_mut(), old_action, None).is_err());
+                    assert_eq!(count(&h.db, "SELECT snooze FROM facts"), 0);
+                }
+            }
+            "已忽略" | "已完成" => h.card("a", "demo-7", outcome, "g", 1)?,
+            "revoked" => {
+                h.db.execute("DELETE FROM scopes WHERE s='a'", [])?;
+                assert!(book(&mut h).is_err());
+            }
+            _ => {}
+        }
+        h.db.execute("UPDATE facts SET snooze=unixepoch()-1", [])?;
+        assert_eq!(
+            data::take(&mut h.db, false)?.is_some(),
+            matches!(outcome, "show" | "new")
+        );
+        assert!(data::take(&mut h.db, false)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_waits_for_revision_and_keeps_delivery_history() -> Result<()> {
+    for state in ["actionable", "done", "withdrawn", "shown", "ignored"] {
+        let (mut db, _) = ready_job()?;
+        db.execute("UPDATE notices SET pending=0", [])?;
+        db.execute(
+            "INSERT INTO feed_replay VALUES('a','demo-7',3,1,?,0)",
+            [state != "shown"],
+        )?;
+        if state == "ignored" {
+            db.execute("UPDATE facts SET local='已忽略'", [])?;
+        }
+        data::apply(
+            &mut db,
+            "a",
+            "g",
+            Some("c2"),
+            json!({"baseline":false,"next_cursor":"hold","items":[]}),
+        )?;
+        assert!(data::take(&mut db, false)?.is_none());
+        let mut updated = cases()[2]["result"].clone();
+        let item = &mut updated["items"][0];
+        item["revision"] = json!(3);
+        item["next"] = json!("latest");
+        if matches!(state, "done" | "withdrawn") {
+            item["state"] = json!(state);
+        }
+        data::apply(&mut db, "a", "g", Some("hold"), updated)?;
+        let delivered = data::take(&mut db, false)?;
+        assert_eq!(delivered.is_some(), state == "actionable");
+        if let Some(text) = delivered {
+            assert!(text.contains("latest"));
+        }
+        assert!(data::take(&mut db, false)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn live_revision_conflict_stops_only_its_scope() -> Result<()> {
+    let (mut db, job) = ready_job()?;
+    let mut v = cases()[2]["result"].clone();
+    v["items"][0]["next"] = json!("conflicting");
+    let error = data::apply(&mut db, "a", "g", Some("c2"), v).unwrap_err();
+    assert!(!job.failed(&mut db, &error)?);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM feed_health WHERE s='a' AND stopped AND reason LIKE '%修订%'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM feed_health WHERE s='b'"),
+        0
+    );
+    assert_eq!(count(&db, "SELECT failures FROM feed_prior"), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires cargo build --release --example feed-replay and staged sample"]
+fn upgrade_snapshot_and_delivery() -> Result<()> {
+    for version in ["1.2.0", "1.3.0", "1.4.0", "1.5.0"] {
+        let t = Test::new()?;
+        let mut h = t.hub()?;
+        let base = t.root.join("original");
+        t.pkg("example.review")?.stage(&base)?;
+        fs::copy(
+            "target/release/examples/feed-replay.exe",
+            base.join("example-feed.exe"),
+        )?;
+        let p = Package::inspect(&base)?;
+        h.install(&p)?;
+        wait(
+            &h,
+            "SELECT count(*) FROM scopes WHERE cursor='c2' AND NOT stale",
+            1,
+        )?;
+        let next = t.root.join("next");
+        p.stage(&next)?;
+        let mut m = p.m.clone();
+        m["version"] = json!(version);
+        fs::write(next.join("plugin.json"), serde_json::to_vec(&m)?)?;
+        h.upgrade(Package::inspect(&next)?)?;
+        let start = Instant::now();
+        if version == "1.5.0" {
+            while !h.upgrade.as_ref().unwrap().finished() {
+                ensure!(start.elapsed() < Duration::from_secs(10));
+                thread::sleep(Duration::from_millis(25));
+            }
+            let (s, e): (String, String) =
+                h.db.query_row("SELECT s,epoch FROM scopes", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            let mut v = cases()[2]["result"].clone();
+            v["items"][0]["revision"] = json!(3);
+            v["items"][0]["next"] = json!("updated");
+            data::apply(&mut h.db, &s, &e, Some("c2"), v)?;
+        }
+        while h.upgrade.is_some() {
+            ensure!(start.elapsed() < Duration::from_secs(15));
+            h.maintain()?;
+            thread::sleep(Duration::from_millis(25));
+        }
+        if matches!(version, "1.2.0" | "1.5.0") {
+            assert!(h.version_note.contains("修订"), "{}", h.version_note);
+            assert_eq!(count(&h.db, "SELECT count(*) FROM feed_prior"), 0);
+            assert_eq!(
+                h.db.query_row("SELECT digest FROM packages", [], |r| r.get::<_, String>(0))?,
+                p.digest
+            );
+        } else {
+            assert_eq!(count(&h.db, "SELECT count(*) FROM feed_prior"), 1);
+            wait(
+                &h,
+                "SELECT count(*) FROM scopes WHERE NOT paused AND NOT stale",
+                1,
+            )?;
+            assert_eq!(
+                count(
+                    &h.db,
+                    "SELECT rev FROM facts JOIN scopes USING(s) WHERE NOT paused"
+                ),
+                if version == "1.3.0" { 3 } else { 2 }
+            );
+            h.restore(&p.id, false)?;
+            wait(
+                &h,
+                "SELECT count(*) FROM scopes WHERE NOT stale AND cursor='c3'",
+                1,
+            )?;
+            assert!(data::take(&mut h.db, false)?.unwrap().contains("updated"));
+            assert!(data::take(&mut h.db, false)?.is_none());
+        }
+        h.change(&p.id, None, true, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn conflict_pages_and_decisions_survive_restart() -> Result<()> {
+    use menu::{Action, Resolution};
+    let t = Test::new()?;
+    let mut h = t.hub()?;
+    let (db, _) = ready_job()?;
+    h.db = db;
+    for n in 1..=25 {
+        h.db.execute("INSERT INTO feed_conflicts(id,owner,k,rev,title,manual,local,snooze) VALUES('p',?,?,3,'same','adopted','',unixepoch()+600)",params![h.owner,format!("demo-{n}")])?;
+    }
+    menu(&mut h)?;
+    let next = h
+        .actions
+        .iter()
+        .position(|v| matches!(v, Action::Conflicts(false, 1)))
+        .unwrap();
+    h.select(std::ptr::null_mut(), 1000 + next, None)?;
+    menu(&mut h)?;
+    assert!(
+        h.actions
+            .iter()
+            .any(|v| matches!(v, Action::Resolve(1, Resolution::Archive)))
+    );
+    h.resolve_conflict(1, Resolution::Archive)?;
+    h.resolve_conflict(2, Resolution::Discard)?;
+    menu(&mut h)?;
+    let adopt = h
+        .actions
+        .iter()
+        .find_map(|v| match v {
+            Action::Resolve(7, r @ Resolution::Apply(_)) => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap();
+    h.resolve_conflict(7, adopt.clone())?;
+    assert!(h.resolve_conflict(7, adopt).is_err());
+    assert_eq!(
+        count(
+            &h.db,
+            "SELECT count(*) FROM facts WHERE manual='adopted' AND snooze>unixepoch()"
+        ),
+        1
+    );
+    let saved = t.root.join("persisted.sqlite");
+    h.db.execute("VACUUM INTO ?", [saved.to_str().unwrap()])?;
+    let reopened = data::open(&saved)?;
+    data::init(&reopened)?;
+    assert_eq!(
+        count(
+            &reopened,
+            "SELECT count(*) FROM feed_conflicts WHERE NOT archived"
+        ),
+        22
+    );
+    assert_eq!(
+        count(
+            &reopened,
+            "SELECT count(*) FROM feed_conflicts WHERE archived AND number IN (1,7)"
+        ),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires staged host and isolated feed relay"]
+fn collector_roundtrip() -> Result<()> {
+    let t = Test::new()?;
+    let mut h = t.hub()?;
+    let path = if let Some(external) = std::env::var_os("SERVANT_TEST_COLLECTOR") {
+        PathBuf::from(external)
+    } else {
+        let sample = t.pkg("example.review")?;
+        let dir = t.root.join("relay");
+        sample.stage(&dir)?;
+        let mut m = sample.m.clone();
+        m["id"] = json!("external.review");
+        m["collector_input"] = json!(true);
+        fs::write(dir.join("plugin.json"), serde_json::to_vec(&m)?)?;
+        dir
+    };
+    let p = Package::inspect(&path)?;
+    h.install(&p)?;
+    assert!(h.workers.is_empty() && !h.has_collector);
+    let secret = format!("{}{}", token()?, token()?);
+    let other = format!("{}{}", token()?, token()?);
+    let send = |v: &Value| -> Result<bool> {
+        let mut child = Command::new(&t.exe)
+            .arg("--feed-import")
+            .env("LOCALAPPDATA", &t.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(v)?)?;
+        Ok(child.wait()?.success())
+    };
+    let request = |sequence: usize, secret: &str, area: &str| {
+        let mut batch = cases()[sequence - 1]["result"].clone();
+        batch["next_cursor"] = json!(sequence.to_string());
+        json!({"id":p.id,"sequence":sequence,"secret":secret,"account":"account-a","area":area,"batch":batch})
+    };
+    let one = request(1, &secret, "one");
+    assert!(!send(&one)?);
+    let s = h.bind_collector(&p.id, "account-a", "one", &secret)?;
+    h.bind_collector(&p.id, "account-a", "two", &other)?;
+    assert!(h.workers.is_empty() && h.has_collector);
+    menu(&mut h)?;
+    for field in ["account", "area", "secret", "id"] {
+        let mut wrong = one.clone();
+        wrong[field] = json!("wrong");
+        assert!(!send(&wrong)?);
+    }
+    let mut unsafe_page = one.clone();
+    unsafe_page["batch"]["items"][0]["evidence"] = json!(["msg/private"]);
+    assert!(!send(&unsafe_page)?);
+    assert!(send(&one)?);
+    assert!(!send(&one)?);
+    assert!(!send(&request(3, &secret, "one"))?);
+    assert!(send(&request(2, &secret, "one"))?);
+    assert!(data::take(&mut h.db, false)?.is_some());
+    assert!(data::take(&mut h.db, false)?.is_none());
+    let fresh = format!("{}{}", token()?, token()?);
+    h.bind_collector(&p.id, "account-a", "one", &fresh)?;
+    assert!(!send(&one)?);
+    h.change(&p.id, Some(&s), true, false)?;
+    assert!(!send(&request(1, &fresh, "one"))?);
+    assert!(send(&request(1, &other, "two"))?);
+    if let Some(sdk) = std::env::var_os("SERVANT_TEST_COLLECTOR_SDK") {
+        let script = r#"import {pathToFileURL} from 'node:url';
+        import {readFileSync} from 'node:fs';
+        const {submitPage}=await import(pathToFileURL(process.argv[1]));
+        const data=JSON.parse(readFileSync(0,'utf8'));
+        submitPage(process.argv[2],{...data,items:data.batch.items});"#;
+        let mut child = Command::new("node")
+            .args(["--input-type=module", "-e", script])
+            .arg(sdk)
+            .arg(&t.exe)
+            .env("LOCALAPPDATA", &t.root)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut raw = request(2, &other, "two");
+        raw["batch"]["items"][0]["evidence"] = json!(["msg/synthetic"]);
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&raw)?)?;
+        ensure!(child.wait()?.success());
+        assert_eq!(
+            count(
+                &h.db,
+                "SELECT count(*) FROM facts WHERE rev=5 AND body NOT LIKE '%synthetic%'"
+            ),
+            1
+        );
+    }
+    h.change(&p.id, None, false, false)?;
+    h.change(&p.id, None, false, true)?;
+    assert!(!send(&request(1, &other, "two"))?);
+    h.change(&p.id, None, true, false)?;
+    assert_eq!(count(&h.db, "SELECT count(*) FROM feed_grants"), 0);
+    assert_eq!(count(&h.db, "SELECT count(*) FROM facts"), 0);
     Ok(())
 }

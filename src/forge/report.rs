@@ -93,7 +93,7 @@ fn metadata(mut file: impl Read + Seek, name: &str) -> Result<Row> {
                         && !palette
                         && !matches!(h[25], 0 | 4)
                         && (3..=768).contains(&len)
-                        && len % 3 == 0
+                        && len.is_multiple_of(3)
                 );
                 ensure!(h[25] != 3 || len / 3 <= 1 << h[24]);
                 palette = true;

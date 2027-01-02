@@ -13,20 +13,29 @@ pub(super) struct View {
     pub(super) page: i64,
 }
 #[derive(Clone)]
+pub(super) enum Resolution {
+    Apply(String),
+    Archive,
+    Discard,
+}
+#[derive(Clone)]
 pub(super) enum Action {
     Browse(View),
+    Conflicts(bool, i64),
+    Resolve(i64, Resolution),
     Label(String, String),
     Install(Option<PathBuf>),
     Add,
     Upgrade(String),
     Bundled(String),
+    BindCollector(String),
     Rollback(String),
     Navigate(String, String),
     Clear(String),
     Hooks(String, bool, String),
     Edit(String, String),
     Change(String, Option<String>, bool, bool),
-    Card(String, String, &'static str),
+    Card(String, String, &'static str, String, i64),
     Forget(i64),
 }
 fn pick(hwnd: HWND, title: &str) -> Option<PathBuf> {
@@ -115,7 +124,21 @@ impl Hub {
                 if enabled { "停用" } else { "启用" },
                 Change(id.clone(), None, false, !enabled),
             );
-            if matches!(id.as_str(), "source.codex" | "source.studio") {
+            let collector: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM feed_channels WHERE id=?)",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if collector {
+                if enabled {
+                    item(
+                        p,
+                        actions,
+                        "授权只读采集器或更换配对码…",
+                        BindCollector(id.clone()),
+                    );
+                }
+            } else if matches!(id.as_str(), "source.codex" | "source.studio") {
                 item(p, actions, "更新为随宿主发行的组件…", Bundled(id.clone()));
             } else {
                 if enabled {
@@ -208,7 +231,14 @@ impl Hub {
                         );
                     }
                 }
-                if !root.is_empty() {
+                if collector && row.get::<_, String>(3)? == self.owner {
+                    item(
+                        d,
+                        actions,
+                        "撤销采集器并清除此范围…",
+                        Change(id.clone(), Some(s.clone()), true, false),
+                    );
+                } else if !root.is_empty() {
                     let installed: bool = row.get(8)?;
                     if installed || enabled && !paused {
                         item(
@@ -295,7 +325,7 @@ impl Hub {
                 }),
             );
         }
-        let mut q=self.db.prepare("SELECT s,k,id,root,title,coalesce(manual,step),state,local,NOT enabled OR paused OR stale OR (id IN ('source.codex','source.studio') AND NOT EXISTS (SELECT 1 FROM events e WHERE e.s=facts.s AND e.k=facts.k AND e.n=facts.rev)),snooze>unixepoch(),rev,body,coalesce((SELECT name FROM feed_labels l WHERE l.s=facts.s),''),max(0,unixepoch()-changed)/60
+        let mut q=self.db.prepare("SELECT s,k,id,root,title,coalesce(manual,step),state,local,NOT enabled OR paused OR stale OR EXISTS(SELECT 1 FROM feed_replay r WHERE r.s=facts.s AND r.k=facts.k) OR (id IN ('source.codex','source.studio') AND NOT EXISTS (SELECT 1 FROM events e WHERE e.s=facts.s AND e.k=facts.k AND e.n=facts.rev)),snooze>unixepoch(),rev,body,coalesce((SELECT name FROM feed_labels l WHERE l.s=facts.s),''),max(0,unixepoch()-changed)/60,epoch,ready
             FROM facts JOIN scopes USING(s) JOIN packages USING(id)
             WHERE owner=?1 AND s NOT IN (SELECT archived FROM feed_prior) AND (?2 IS NULL OR s=?2)
             ORDER BY local='' DESC,CASE WHEN ?3 THEN state IN ('waiting','actionable') ELSE state='actionable' END DESC,
@@ -382,22 +412,85 @@ impl Hub {
             item(c, actions, "修改我的下一步…", Edit(s.clone(), k.clone()));
             for op in ["稍后 10 分钟", "已完成", "已忽略", "恢复跟踪", "独立保存"]
             {
-                item(c, actions, op, Card(s.clone(), k.clone(), op));
+                if op == "稍后 10 分钟"
+                    && (state != "actionable" || !local.is_empty() || r.get::<_, bool>(8)?)
+                {
+                    continue;
+                }
+                item(
+                    c,
+                    actions,
+                    op,
+                    Card(s.clone(), k.clone(), op, r.get(14)?, r.get(15)?),
+                );
             }
         }
         if count == 0 {
             line(m, MF_GRAYED, 0, "暂无工作卡片")
         }
-        let mut conflicts=self.db.prepare("SELECT id,title,rev,manual,local,snooze FROM feed_conflicts WHERE owner=? ORDER BY rowid DESC LIMIT 24")?;
-        let mut rows = conflicts.query([&self.owner])?;
+        let (archived, page) = self.conflicts;
+        let list = sub(
+            m,
+            &format!(
+                "回退{} · 第 {} 页",
+                if archived { "归档" } else { "待核对" },
+                page + 1
+            ),
+        );
+        item(
+            list,
+            actions,
+            if archived {
+                "查看待核对"
+            } else {
+                "查看归档"
+            },
+            Conflicts(!archived, 0),
+        );
+        if page > 0 {
+            item(list, actions, "上一页", Conflicts(archived, page - 1));
+        }
+        let mut conflicts=self.db.prepare("SELECT c.number,c.id,c.k,c.title,c.rev,c.manual,c.local,
+            CASE WHEN c.snooze>0 THEN datetime(c.snooze,'unixepoch','localtime') ELSE '无' END,
+            (SELECT json_array(sc.s,sc.epoch,f.rev,f.ready,f.manual,f.local,f.snooze)
+             FROM scopes sc JOIN facts f USING(s) JOIN packages USING(id)
+             WHERE sc.id=c.id AND sc.owner=c.owner AND f.k=c.k AND NOT paused AND NOT stale AND enabled
+             AND NOT EXISTS(SELECT 1 FROM feed_replay WHERE s=sc.s AND k=c.k))
+            FROM feed_conflicts c WHERE c.owner=? AND c.archived=? ORDER BY number DESC LIMIT 25 OFFSET ?")?;
+        let mut rows = conflicts.query(params![self.owner, archived, page * 24])?;
+        let mut n = 0;
         while let Some(r) = rows.next()? {
+            if n == 24 {
+                item(list, actions, "下一页", Conflicts(archived, page + 1));
+                break;
+            }
+            n += 1;
+            let number: i64 = r.get(0)?;
             let p = sub(
-                m,
+                list,
                 &format!(
-                    "回退待核对 · {} · {} · r{}",
-                    r.get::<_, String>(0)?,
-                    display(&r.get::<_, String>(1)?),
-                    r.get::<_, i64>(2)?
+                    "#{} · {} · {} · r{}",
+                    number,
+                    display(&r.get::<_, String>(3)?),
+                    display(&r.get::<_, String>(2)?),
+                    r.get::<_, i64>(4)?
+                ),
+            );
+            line(
+                p,
+                MF_GRAYED,
+                0,
+                &format!("{} · {}", r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+            );
+            line(
+                p,
+                MF_GRAYED,
+                0,
+                &format!(
+                    "我的下一步 · {}",
+                    r.get::<_, Option<String>>(5)?
+                        .as_deref()
+                        .unwrap_or("使用来源文字")
                 ),
             );
             line(
@@ -405,13 +498,28 @@ impl Hub {
                 MF_GRAYED,
                 0,
                 &format!(
-                    "{} · {}",
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(3)?
-                        .as_deref()
-                        .unwrap_or("未指定下一步")
+                    "处理状态 · {}　暂缓至 · {}",
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?
                 ),
             );
+            if !archived {
+                if let Some(stamp) = r.get::<_, Option<String>>(8)? {
+                    item(
+                        p,
+                        actions,
+                        "采用到当前事项…",
+                        Resolve(number, Resolution::Apply(stamp)),
+                    );
+                } else {
+                    line(p, MF_GRAYED, 0, "未匹配已同步的事项，暂不能采用");
+                }
+                item(p, actions, "归档", Resolve(number, Resolution::Archive));
+                item(p, actions, "放弃…", Resolve(number, Resolution::Discard));
+            }
+        }
+        if n == 0 {
+            line(list, MF_GRAYED, 0, "暂无记录");
         }
         let saved = sub(m, "独立保存的事项");
         let mut q = self
@@ -442,6 +550,49 @@ impl Hub {
                         "请输入最多 48 字的单行名称"
                     );
                     self.db.execute("INSERT OR REPLACE INTO feed_labels SELECT s,? FROM scopes WHERE s=? AND owner=?",params![label,s,self.owner])?;
+                }
+            }
+            Action::Conflicts(archived, page) => self.conflicts = (archived, page),
+            Action::Resolve(number, choice) => {
+                let ok = match &choice {
+                    Resolution::Archive => true,
+                    Resolution::Discard => confirm(
+                        hwnd,
+                        "放弃回退记录",
+                        &format!("永久删除待核对记录 #{number}？当前事项不会改变。"),
+                    ),
+                    Resolution::Apply(_) => confirm(
+                        hwnd,
+                        "采用人工修改",
+                        &format!(
+                            "将记录 #{number} 的下一步和本地处理状态用于当前同键事项，覆盖当前人工修改。仍有效的预约仅用于当前待办。继续？"
+                        ),
+                    ),
+                };
+                if ok {
+                    self.resolve_conflict(number, choice)?;
+                }
+            }
+            Action::BindCollector(id) => {
+                let mut account = String::new();
+                let mut area = String::new();
+                if edit_step(hwnd, &mut account, "账号代号 · 不要填写密码或凭据")?
+                    && edit_step(hwnd, &mut area, "工作区或项目代号")?
+                    && confirm(
+                        hwnd,
+                        "授权只读采集器",
+                        &format!(
+                            "来源 {id}\n账号代号 {account}\n范围 {area}\n只接收脱敏卡片，不能发送消息。相同范围的旧配对码会失效。只将新配对码交给可信本机采集器。继续？"
+                        ),
+                    )
+                {
+                    let secret = format!("{}{}", token()?, token()?);
+                    let mut display = secret.clone();
+                    if edit_step(hwnd, &mut display, "复制一次性显示的配对码，保存后生效")?
+                    {
+                        ensure!(display == secret, "配对码已改动，未授权");
+                        self.bind_collector(&id, &account, &area, &secret)?;
+                    }
                 }
             }
             Action::Bundled(id) => {
@@ -493,6 +644,9 @@ impl Hub {
                 };
                 let p = Package::inspect(&path)?;
                 let detail = match &*p.id {
+                    _ if p.m["collector_input"] == true => {
+                        "隔离的只读卡片入口。安装后需要按账号和项目范围配对。停用将使配对码失效。"
+                    }
                     "source.codex" => "初始项目为空。需另行授权目录，不改动 Codex Hook 配置。",
                     "source.studio" => "读取 AIStudio 发送给桌宠的任务状态。",
                     _ => "在 AppContainer 中执行，不授予网络或桌宠内部权限。",
@@ -592,7 +746,7 @@ impl Hub {
                     self.change(&id, project.as_deref(), remove, on)?;
                 }
             }
-            Action::Card(s, k, op) => self.card(&s, &k, op)?,
+            Action::Card(s, k, op, epoch, ready) => self.card(&s, &k, op, &epoch, ready)?,
             Action::Forget(row) => {
                 if confirm(hwnd, "删除独立事项", "确定删除这条已保存的事项？") {
                     self.db.execute("DELETE FROM saved WHERE rowid=?", [row])?;
@@ -601,8 +755,52 @@ impl Hub {
         }
         Ok(())
     }
-    pub(super) fn card(&mut self, s: &str, k: &str, op: &str) -> Result<()> {
-        let tx = self.db.transaction()?;
+    pub(super) fn resolve_conflict(&mut self, number: i64, choice: Resolution) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Resolution::Apply(stamp) = &choice {
+            let (s,k,ready,seconds):(String,String,i64,i64)=tx.query_row(
+                "SELECT sc.s,f.k,f.ready,CASE WHEN c.local='' AND f.state='actionable' THEN max(0,c.snooze-unixepoch()) ELSE 0 END
+                 FROM feed_conflicts c JOIN scopes sc ON sc.id=c.id AND sc.owner=c.owner
+                 JOIN packages p ON p.id=sc.id JOIN facts f ON f.s=sc.s AND f.k=c.k
+                 WHERE c.number=? AND c.owner=? AND NOT c.archived AND NOT sc.paused AND NOT sc.stale AND p.enabled
+                 AND NOT EXISTS(SELECT 1 FROM feed_replay WHERE s=sc.s AND k=c.k)
+                 AND json_array(sc.s,sc.epoch,f.rev,f.ready,f.manual,f.local,f.snooze)=?",
+                 params![number,self.owner,stamp],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).context("事项已变化，请重新核对")?;
+            tx.execute("UPDATE facts SET manual=c.manual,local=c.local,snooze=0 FROM feed_conflicts c WHERE c.number=? AND facts.s=? AND facts.k=?",params![number,s,k])?;
+            tx.execute("UPDATE notices SET pending=0 WHERE s=? AND k=? AND EXISTS(SELECT 1 FROM feed_conflicts WHERE number=? AND local<>'')",params![s,k,number])?;
+            if seconds > 0 {
+                data::snooze(&tx, &s, &k, ready, seconds)?;
+            }
+        }
+        let sql = if matches!(choice, Resolution::Discard) {
+            "DELETE FROM feed_conflicts WHERE number=? AND owner=? AND NOT archived"
+        } else {
+            "UPDATE feed_conflicts SET archived=1 WHERE number=? AND owner=? AND NOT archived"
+        };
+        ensure!(
+            tx.execute(sql, params![number, self.owner])? == 1,
+            "记录已处理或已过期"
+        );
+        tx.commit()?;
+        self.conflicts.1 = 0;
+        Ok(())
+    }
+
+    pub(super) fn card(
+        &mut self,
+        s: &str,
+        k: &str,
+        op: &str,
+        epoch: &str,
+        ready: i64,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM scopes JOIN facts USING(s) WHERE s=? AND k=? AND owner=? AND epoch=? AND ready=? AND s NOT IN (SELECT archived FROM feed_prior))",
+            params![s,k,self.owner,epoch,ready],|r|r.get::<_,bool>(0))?,"卡片已更新，请重新打开菜单");
         match op {
             "独立保存" => {
                 tx.execute(
@@ -611,11 +809,10 @@ impl Hub {
                 )?;
             }
             "稍后 10 分钟" => {
-                tx.execute(
-                    "UPDATE facts SET snooze=unixepoch()+600 WHERE s=? AND k=?",
-                    [s, k],
-                )?;
-                tx.execute("UPDATE notices SET pending=1 WHERE (s,k,ready) IN (SELECT s,k,ready FROM facts WHERE s=? AND k=? AND state='actionable' AND local='')",[s,k])?;
+                let id: String =
+                    tx.query_row("SELECT id FROM scopes WHERE s=?", [s], |r| r.get(0))?;
+                scope::grant(&tx, s, epoch, &id)?;
+                data::snooze(&tx, s, k, ready, 600)?;
             }
             _ => {
                 tx.execute(

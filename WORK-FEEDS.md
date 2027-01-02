@@ -15,6 +15,18 @@
 - 最多 128 页，所有页通过后在同一事务提交。页号跳跃、重复键、快照漂移、进程退出和撤销不会提交半份基线。内置来源持久化首次读取水位，第三方需要自行保证重试时能恢复快照或补发增量。
 - 基线静默，保留仍可核实的既有待展示项。已结束、撤回、离开范围或本地已处理的卡不提醒。稍后十分钟只约束当前就绪代次。菜单中「查看全部」可切页和按上次变化时间排序，重新打开菜单查看所选页。来源范围子菜单可筛选项目或设置本机别名。
 
+## 提醒与回退核对
+
+首次基线静默。对未处理且已就绪的事项选择「稍后 10 分钟」会建立一次预约。重复选择延后同一条预约。旧菜单不能操作新的就绪代次。离线、暂停和待补拉期间不展示提醒。
+
+升级时用同一快照里的游标和历史事实验证候选。切换前发现数据推进会重新探测，最多重试三次。同键同修订改正文会拒绝候选。运行中的来源出现此冲突会停止同步，需要作者提升修订号并由用户恢复。回退后按事项键和就绪代次单独核对投递，等旧版追平已知修订后再用当前文案提醒。已展示的提醒不会因文案改变而重复。
+
+回退待核对列表按当前用户分页，每页 24 条，显示事项键、修订号、人工修改和暂缓时间。可逐条采纳、归档或删除。当前卡片发生变化时需重新打开菜单核对。
+
+## 只读采集器
+
+只接受显式声明 `collector_input: true` 的独立来源。安装后从来源菜单选择「授权只读采集器或更换配对码」，输入账号和范围代号。操作细节及示例见 Servant-Plugins 的 `packages/plugin-sdk/WINDOWS.md`。每个范围单独配对，平台身份和脱敏由可信采集端负责。宿主仅核验本机用户、范围、配对密钥、授权代次、来源包和递增序号。停用使配对码失效，重新启用后需重新配对。撤销会清除此范围。此类来源暂不支持就地升级。
+
 ## 故障与回退
 
 | 场景 | 处理 |
@@ -33,7 +45,15 @@
 默认测试使用虚构数据。打包后运行以下命令，使用隔离的临时工作库，无需真实客户端或模型额度。
 
 ```powershell
-cargo test --release --locked --bin haiyue-pet -- --ignored --nocapture --test-threads=1 feeds::qa::boundary feeds::qa::external feeds::qa::local_hooks_isolated feeds::qa::upgrade_feed feeds::qa::paged_package
+cargo build --release --locked --example feed-replay
+cargo test --release --locked --bin haiyue-pet -- --ignored --nocapture --test-threads=1 feeds::qa::boundary feeds::qa::external feeds::qa::local_hooks_isolated feeds::qa::upgrade_feed feeds::qa::paged_package feeds::qa::upgrade_snapshot_and_delivery feeds::qa::collector_roundtrip
+```
+
+默认使用自带测试来源。跨仓库验证时先在相邻插件仓库按 SDK 文档构建 `external.review`，运行测试前设置以下两个变量，以覆盖真实 Rust 中继和 Node.js 提交路径。
+
+```powershell
+$env:SERVANT_TEST_COLLECTOR = (Resolve-Path ../Servant-Plugins/dist/collector-review-1).Path
+$env:SERVANT_TEST_COLLECTOR_SDK = (Resolve-Path ../Servant-Plugins/packages/plugin-sdk/collector.mjs).Path
 ```
 
 不带分页的原七步样例保留在 `tests/fixtures/h3-cases.json`。真实账号、私有远端采集器、旧版双向发行矩阵及 macOS 需要独立验收。

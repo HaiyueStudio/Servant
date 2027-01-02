@@ -1,6 +1,5 @@
 //! work.feed updates use a paused previous scope as the rollback snapshot.
 use super::*;
-use anyhow::bail;
 use rusqlite::OptionalExtension;
 
 struct Candidate {
@@ -9,8 +8,90 @@ struct Candidate {
     old: String,
     scope: String,
     epoch: String,
+    owner: String,
+    snapshot: (Option<String>, i64),
+    retries: u8,
+}
+impl Candidate {
+    fn stamp(&self, db: &Connection) -> Result<(Option<String>, i64)> {
+        Ok(db.query_row("SELECT cursor,coalesce(generation,0) FROM scopes JOIN packages USING(id) LEFT JOIN feed_sequence USING(s)
+            WHERE s=? AND id=? AND epoch=? AND owner=? AND digest=? AND enabled AND NOT paused
+            AND s NOT IN (SELECT s FROM feed_health WHERE stopped)",params![self.scope,self.id,self.epoch,self.owner,self.old],|r|Ok((r.get(0)?,r.get(1)?)))?)
+    }
+    fn probe(mut self, path: &Path) -> Result<Self> {
+        let mut isolated = Connection::open_in_memory()?;
+        data::init(&isolated)?;
+        {
+            // Capture one read snapshot, then release all store locks before spawning the provider.
+            let mut db = data::open(path)?;
+            let read = db.transaction()?;
+            self.snapshot = self.stamp(&read)?;
+            let target = isolated.transaction()?;
+            target.execute(
+                "INSERT INTO packages VALUES(?,?,1)",
+                [&self.id, &self.digest],
+            )?;
+            target.execute(
+                "INSERT INTO scopes(s,id,epoch,paused,cursor) VALUES(?,?,?,0,?)",
+                params![self.scope, self.id, self.epoch, self.snapshot.0],
+            )?;
+            {
+                let mut query =
+                    read.prepare("SELECT s,k,rev,body,state,ready FROM facts WHERE s=?")?;
+                let mut rows = query.query([&self.scope])?;
+                let mut insert = target
+                    .prepare("INSERT INTO facts(s,k,rev,body,state,ready) VALUES(?,?,?,?,?,?)")?;
+                while let Some(row) = rows.next()? {
+                    insert.execute(params![
+                        row.get_ref(0)?,
+                        row.get_ref(1)?,
+                        row.get_ref(2)?,
+                        row.get_ref(3)?,
+                        row.get_ref(4)?,
+                        row.get_ref(5)?
+                    ])?;
+                }
+            }
+            target.commit()?;
+        }
+        let mut probe = || -> Result<()> {
+            let staged = pkg::installed(path, &self.id, &self.digest)?;
+            let mut cmd = staged.command();
+            cmd.arg("--stdio");
+            let mut rpc = Process::isolated(cmd, &staged.m, true, Arc::default())?;
+            let cursor = self.snapshot.0.as_deref();
+            let v = pages::external(&staged.m, cursor, |request| rpc.call(request))?;
+            data::apply_pages(&mut isolated, &self.scope, &self.epoch, cursor, v)
+        };
+        if let Err(e) = probe() {
+            if e.is::<data::RevisionConflict>()
+                || matches!(
+                    e.downcast_ref::<crate::bridge::Fault>(),
+                    Some(crate::bridge::Fault::Protocol(_))
+                )
+            {
+                let mut db = data::open(path)?;
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if self.stamp(&tx)? == self.snapshot {
+                    tx.execute(
+                        "UPDATE feed_files SET bad=1 WHERE id=? AND digest=?",
+                        [&self.id, &self.digest],
+                    )?;
+                    tx.commit()?;
+                }
+            }
+            return Err(e);
+        }
+        Ok(self)
+    }
 }
 pub(super) struct Update(thread::JoinHandle<Result<Candidate>>);
+#[cfg(test)]
+impl Update {
+    pub(super) fn finished(&self) -> bool {
+        self.0.is_finished()
+    }
+}
 fn number(p: &Package) -> Result<Vec<u32>> {
     Ok(p.m["version"]
         .as_str()
@@ -75,12 +156,19 @@ impl Hub {
     }
     pub(super) fn upgrade(&mut self, p: Package) -> Result<()> {
         ensure!(
-            self.upgrade.is_none() && p.m["permissions"] == json!([]),
+            self.upgrade.is_none()
+                && p.m["permissions"] == json!([])
+                && p.m["collector_input"] != true
+                && !self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM feed_channels WHERE id=?)",
+                    [&p.id],
+                    |r| r.get::<_, bool>(0)
+                )?,
             "仅支持无额外权限的第三方来源"
         );
-        let (old,s,e,cursor):(String,String,String,Option<String>)=self.db.query_row(
-          "SELECT digest,s,epoch,cursor FROM packages JOIN scopes USING(id) WHERE id=? AND owner=? AND enabled AND NOT paused AND s NOT IN (SELECT s FROM feed_health WHERE stopped)",
-          [&p.id,&self.owner],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let (old,s,e):(String,String,String)=self.db.query_row(
+          "SELECT digest,s,epoch FROM packages JOIN scopes USING(id) WHERE id=? AND owner=? AND enabled AND NOT paused AND s NOT IN (SELECT s FROM feed_health WHERE stopped)",
+          [&p.id,&self.owner],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let prev = pkg::installed(&self.path, &p.id, &old)?;
         ensure!(number(&p)? > number(&prev)?, "升级版本必须递增");
         ensure!(
@@ -91,6 +179,7 @@ impl Hub {
             )?,
             "候选已隔离"
         );
+        let owner = self.owner.clone();
         let path = self.path.clone();
         let digest = p.digest.clone();
         let id = p.id.clone();
@@ -107,54 +196,42 @@ impl Hub {
                 p.stage(&tmp)?;
                 fs::rename(tmp, &dest)?;
             }
-            let probe = || -> Result<()> {
-                let staged = pkg::installed(&path, &id, &digest)?;
-                let mut cmd = staged.command();
-                cmd.arg("--stdio");
-                let mut rpc = Process::isolated(cmd, &staged.m, true, Arc::default())?;
-                let mut isolated = Connection::open_in_memory()?;
-                data::init(&isolated)?;
-                isolated.execute("INSERT INTO packages VALUES(?,?,1)", [&id, &digest])?;
-                isolated.execute(
-                    "INSERT INTO scopes(s,id,epoch,paused,cursor) VALUES(?,?,?,0,?)",
-                    params![s, id, e, cursor],
-                )?;
-                let v = pages::external(&staged.m, cursor.as_deref(), |request| rpc.call(request))?;
-                data::apply_pages(&mut isolated, &s, &e, cursor.as_deref(), v)
-            };
-            if let Err(e) = probe() {
-                if !matches!(
-                    e.downcast_ref::<crate::bridge::Fault>(),
-                    Some(crate::bridge::Fault::Protocol(_))
-                ) {
-                    return Err(e.context("候选暂未通过探测，保留当前版本"));
-                }
-                data::open(&path)?
-                    .execute("UPDATE feed_files SET bad=1 WHERE digest=?", [&digest])?;
-                bail!("候选握手或游标探测失败，已隔离")
-            }
-            Ok(Candidate {
+            Candidate {
                 digest,
                 id,
                 old,
                 scope: s,
                 epoch: e,
-            })
+                owner,
+                snapshot: (None, 0),
+                retries: 0,
+            }
+            .probe(&path)
         })));
         Ok(())
     }
-    fn complete_upgrade(&mut self, c: Candidate) -> Result<()> {
+    fn complete_upgrade(&mut self, mut c: Candidate) -> Result<bool> {
+        let _verified = pkg::installed(&self.path, &c.id, &c.digest)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure!(c.owner == self.owner);
+        if c.stamp(&tx)? != c.snapshot {
+            drop(tx);
+            ensure!(c.retries < 3, "来源持续更新，请稍后重试");
+            c.retries += 1;
+            let path = self.path.clone();
+            self.upgrade = Some(Update(thread::spawn(move || c.probe(&path))));
+            return Ok(false);
+        }
         let Candidate {
             digest,
             id,
             old,
             scope: s,
             epoch,
+            ..
         } = c;
-        let _verified = pkg::installed(&self.path, &id, &digest)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let next = token()?;
         ensure!(
             tx.execute(
@@ -182,13 +259,15 @@ impl Hub {
             "INSERT INTO feed_health SELECT ?,reason,stopped,gap FROM feed_health WHERE s=?",
             [&next, &s],
         )?;
+        tx.execute("INSERT INTO feed_replay SELECT ?,k,rev,ready,pending,snooze FROM feed_replay WHERE s=?",[&next,&s])?;
         tx.execute("UPDATE notices SET pending=0 WHERE s=?", [&s])?;
         tx.execute(
             "INSERT INTO feed_prior(id,archived,digest) VALUES(?,?,?)",
             [&id, &s, &old],
         )?;
         tx.commit()?;
-        self.refresh()
+        self.refresh()?;
+        Ok(true)
     }
     pub(super) fn restore(&mut self, id: &str, auto: bool) -> Result<()> {
         let (old, s): (String, String) = self.db.query_row(
@@ -197,7 +276,11 @@ impl Hub {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let _old = pkg::installed(&self.path, id, &old)?;
-        let tx = self.db.transaction()?;
+        // Acquire the writer before reading live facts. The worker can otherwise
+        // advance the cursor and invalidate a deferred read-to-write upgrade.
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if auto {
             tx.execute(
                 "UPDATE feed_files SET bad=1 WHERE digest=(SELECT digest FROM packages WHERE id=?)",
@@ -211,17 +294,27 @@ impl Hub {
             params![id, s, self.owner],
             |r| r.get(0),
         )?;
-        let conflicts=tx.execute("INSERT INTO feed_conflicts
+        let conflicts=tx.execute("INSERT INTO feed_conflicts(id,owner,k,rev,title,manual,local,snooze)
             SELECT ?1,?2,n.k,n.rev,n.title,n.manual,n.local,n.snooze FROM facts n LEFT JOIN facts o ON o.s=?3 AND o.k=n.k
             WHERE n.s=?4 AND (o.body IS NOT n.body OR o.ready IS NOT n.ready OR o.state IS NOT n.state)
             AND (n.manual IS NOT o.manual OR n.local<>coalesce(o.local,'') OR n.snooze<>coalesce(o.snooze,0))",
             params![id,self.owner,s,live])?;
         tx.execute("UPDATE facts AS o SET manual=n.manual,local=n.local,snooze=n.snooze
             FROM facts AS n WHERE o.s=? AND n.s=? AND o.k=n.k AND o.body=n.body AND o.ready=n.ready AND o.state=n.state",[&s,&live])?;
-        tx.execute("UPDATE notices AS o SET pending=EXISTS(
-            SELECT 1 FROM notices n JOIN facts f USING(s,k,ready) JOIN facts prior ON prior.s=o.s AND prior.k=o.k
-            WHERE n.s=?1 AND n.k=o.k AND n.ready=o.ready AND n.kind=o.kind AND n.pending AND f.body=prior.body AND f.state=prior.state AND f.local='')
-            WHERE o.s=?2",[&live,&s])?;
+        // Delivery belongs to a ready generation, not the exact wording used by a release.
+        tx.execute("DELETE FROM feed_replay WHERE s=?", [&s])?;
+        tx.execute("INSERT INTO feed_replay SELECT ?1,f.k,f.rev,f.ready,
+            coalesce(n.pending,0) AND f.local='' AND f.state='actionable',f.snooze
+            FROM facts f LEFT JOIN notices n ON n.s=f.s AND n.k=f.k AND n.ready=f.ready AND n.kind='ready'
+            WHERE f.s=?2 AND f.ready>0", [&s,&live])?;
+        tx.execute("INSERT OR REPLACE INTO feed_replay SELECT ?,k,rev,ready,pending,snooze FROM feed_replay WHERE s=?",[&s,&live])?;
+        // Keep the original queue slot visible to diagnostics while stale.
+        // take() excludes both stale scopes and unresolved replay guards.
+        tx.execute("INSERT INTO notices(s,k,ready,kind,pending)
+            SELECT r.s,r.k,r.ready,'ready',r.pending FROM feed_replay r JOIN facts f USING(s,k,ready)
+            WHERE r.s=? AND f.state='actionable' AND (r.pending OR EXISTS
+                (SELECT 1 FROM notices n WHERE n.s=r.s AND n.k=r.k AND n.ready=r.ready AND n.kind='ready'))
+            ON CONFLICT(s,k,ready,kind) DO UPDATE SET pending=excluded.pending",[&s])?;
         tx.execute("UPDATE packages SET digest=? WHERE id=?", [&old, id])?;
         tx.execute("DELETE FROM scopes WHERE id=? AND s<>?", [id, &s])?;
         tx.execute("DELETE FROM feed_prior WHERE id=?", [id])?;
@@ -252,7 +345,11 @@ impl Hub {
                 .join()
                 .map_err(|_| anyhow::anyhow!("验证线程异常"))?;
             self.version_note = match result.and_then(|c| self.complete_upgrade(c)) {
-                Ok(()) => "来源已升级，可从服务菜单回退".into(),
+                Ok(true) => "来源已升级，可从服务菜单回退".into(),
+                Ok(false) => "来源游标或事实已变化，正在重新验证".into(),
+                Err(e) if e.is::<data::RevisionConflict>() => {
+                    "升级拒绝，同一修订内容冲突，已保留原版本".into()
+                }
                 Err(_) => "升级失败，已保留原版本。请核对包与游标兼容性。".into(),
             }
         }

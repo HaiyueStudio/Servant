@@ -58,6 +58,13 @@ fn main() {
             }
             return;
         }
+        Some("--feed-import") => {
+            if feeds::import().is_err() {
+                eprintln!("工作来源导入失败，请核实本机授权、范围、序号及数据格式");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some("--extension-test") => {
             if let Err(e) = extensions::probe() {
                 // A GUI process can outlive the caller's diagnostic pipes.

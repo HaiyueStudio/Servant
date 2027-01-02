@@ -68,6 +68,9 @@ fn main() -> Result<()> {
                 ready = true;
                 out["result"] = json!({"id":m["id"],"version":m["version"],"protocol":1,"services":["work.feed/v1"]});
             }
+            "feed.poll" if ready && m["collector_input"] == true && p["batch"].is_object() => {
+                out["result"] = p["batch"].clone();
+            }
             "feed.poll" if ready && m["snapshot_pages"] == true => {
                 if p["cursor"].is_null() {
                     let page = p["page"].as_u64().context("page")?;
