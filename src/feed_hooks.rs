@@ -47,10 +47,12 @@ impl Plan {
                     .all(|c| c.is_ascii_hexdigit())
         );
         let exe = base.join(format!("PetHook-{}-{}.exe", &sha[..16], &token[..12]));
+        // Windows can return 8.3 directory names (e.g. RUNNER~1) for TEMP.
+        // The executable path is double-quoted in command().
         ensure!(
             exe.to_str().is_some_and(|v| v
                 .chars()
-                .all(|c| c.is_alphanumeric() || " :._-()\\/".contains(c))),
+                .all(|c| c.is_alphanumeric() || " :._-()~\\/".contains(c))),
             "本地数据目录不支持安全的 Hook 命令"
         );
         Ok(Self {
@@ -158,6 +160,35 @@ impl Plan {
         result.with_context(|| format!("入口已停用，请检查 {}", self.file().display()))
     }
 }
+#[cfg(test)]
+#[test]
+fn hook_command_supports_short_names_and_rejects_shell_syntax() -> Result<()> {
+    let plan = |base: &str| {
+        Plan::new(
+            Path::new(base),
+            String::new(),
+            String::new(),
+            "a".repeat(32),
+            "b".repeat(64),
+            false,
+        )
+    };
+    let command = plan(r"C:\Users\RUNNER~1\AppData\Local\Pet Data")?.command();
+    assert_eq!(
+        command,
+        format!(
+            "\"C:/Users/RUNNER~1/AppData/Local/Pet Data/PetHook-{}-{}.exe\" --codex-hook {}",
+            "b".repeat(16),
+            "a".repeat(12),
+            "a".repeat(32)
+        )
+    );
+    for marker in ["\"", "&", "|", "%", "$", "\n", "\r", ">"] {
+        assert!(plan(&format!(r"C:\Users\RUNNER~1\bad{marker}name")).is_err());
+    }
+    Ok(())
+}
+
 impl Hub {
     pub(super) fn local_hooks(&mut self, s: &str, install: bool, exe: &Path) -> Result<()> {
         let base = self.path.parent().unwrap();
