@@ -8,7 +8,39 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const CODEX: &str = "source.codex";
 const STUDIO: &str = "source.studio";
 fn count(db: &Connection, q: &str) -> i64 {
-    db.query_row(q, [], |r| r.get(0)).unwrap()
+    // The test observer can race an exclusive commit on a busy Windows runner.
+    // Retry only its read, never the operation or assertion being tested.
+    let start = Instant::now();
+    loop {
+        match db.query_row(q, [], |r| r.get(0)) {
+            Ok(n) => return n,
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && start.elapsed() < Duration::from_secs(3) =>
+            {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => panic!("test query {q} failed: {e}"),
+        }
+    }
+}
+#[test]
+fn observation_waits_for_concurrent_commit() -> Result<()> {
+    let t = Test::new()?;
+    let path = t.root.join("observer.sqlite3");
+    let observer = data::open(&path)?;
+    observer.busy_timeout(Duration::ZERO)?;
+    let writer = data::open(&path)?;
+    writer.execute_batch(
+        "CREATE TABLE sample(n INTEGER); BEGIN EXCLUSIVE; INSERT INTO sample VALUES(7)",
+    )?;
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(125));
+        writer.execute_batch("COMMIT")
+    });
+    assert_eq!(count(&observer, "SELECT n FROM sample"), 7);
+    release.join().unwrap()?;
+    Ok(())
 }
 fn cases() -> Vec<Value> {
     serde_json::from_str(include_str!("../tests/fixtures/h3-cases.json")).unwrap()
